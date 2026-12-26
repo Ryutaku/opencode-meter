@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
 import {
+  cacheHitPercent,
   computeDetailedStats,
   computeStats,
   formatCount,
@@ -146,5 +147,20 @@ describe("formatCount / formatDuration", () => {
     assert.equal(formatDuration(42), "42s")
     assert.equal(formatDuration(125), "2m 05s")
     assert.equal(formatDuration(null), "—")
+  })
+})
+
+describe("cacheHitPercent", () => {
+  test("null without a prompt to measure", () => {
+    assert.equal(cacheHitPercent(null), null)
+    assert.equal(cacheHitPercent({ input: 0, cacheRead: 0, cacheWrite: 0 }), null)
+  })
+  test("cache reads over the whole prompt", () => {
+    assert.equal(cacheHitPercent({ input: 100, cacheRead: 900, cacheWrite: 0 }), 90)
+    // Writes count toward the prompt, reads are the hit.
+    assert.equal(cacheHitPercent({ input: 250, cacheRead: 500, cacheWrite: 250 }), 50)
+  })
+  test("all-cached prompt hits 100", () => {
+    assert.equal(cacheHitPercent({ input: 0, cacheRead: 48000, cacheWrite: 0 }), 100)
   })
 })

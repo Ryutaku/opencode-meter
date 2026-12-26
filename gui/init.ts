@@ -1,6 +1,7 @@
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 import {
+  cacheHitPercent,
   computeDetailedStats,
   formatCount,
   formatDuration,
@@ -139,33 +140,20 @@ function formatUpdated(completedAt: number | null): string {
   return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-// The panel is a solid acrylic sheet: no translucency at all, since the
-// plugin API draws only a node's own surface and cannot sample the pixels
-// behind it — a see-through sheet would just put the timeline under the
-// text. The material is the fill plus its own light: a cool light source at
-// the top-left corner, a diagonal sheen band, a bright top edge, and a
-// hover lift, with the floating shadow under it.
-//
-// The palette is the panel's own: the host's semantic tokens are neutral
-// greys, and this panel's whole job is showing budgets, so color carries
-// data. The rule is one hue per metric, taken from this table by both
-// surfaces — the context teal, the speed violet, and the sky / green /
-// slate of the 5-hour, weekly and monthly windows. A hue therefore never means two
-// things, and a ring in the toolbar and the matching row in the panel are
-// the same color by construction. Amber and vermilion are reserved for
-// "this budget is running out" and override a metric's hue; text stays on
-// the host's ink tokens so contrast stays the host's. Within one metric,
-// its own hue is graded by strength (the prompt bar's cache layers), so a
-// section never turns into a rainbow.
-const RADIUS = 16
+// OpenCode has no backdrop blur. Keep the base opaque so transcript
+// text cannot bleed through, and paint the reflected light above it.
+const RADIUS = 19
+const GLINT_RADIUS = 300
+const LIGHT_ANGLE = 125
+const DARK_ANGLE = 165
 
 const PALETTE = Object.freeze({
   dark: Object.freeze({
-    glass: "#1b2330",
-    glassHover: "#232d3d",
-    sectionHover: "#ffffff12",
-    edge: "#ffffff59",
-    edgeTop: "#ffffff6b",
+    glass: "#303030",
+    sectionHover: "#ffffff08",
+    edge: "#ffffff17",
+    outline: "#00000024",
+    glint: "#ffffff08",
     hairline: "#ffffff1a",
     track: "#ffffff17",
     context: "#4fd1c5",
@@ -177,11 +165,11 @@ const PALETTE = Object.freeze({
     vermilion: "#f0776f",
   }),
   light: Object.freeze({
-    glass: "#f7faff",
-    glassHover: "#ffffff",
-    sectionHover: "#1b27400e",
-    edge: "#1b274040",
-    edgeTop: "#1b274026",
+    glass: "#fbfcff",
+    sectionHover: "#38548c07",
+    edge: "#526f9259",
+    outline: "#425a771a",
+    glint: "#ffffffad",
     hairline: "#1b27401a",
     track: "#1b274014",
     context: "#0d9488",
@@ -198,61 +186,53 @@ function paletteOf(dark: boolean) {
   return dark ? PALETTE.dark : PALETTE.light
 }
 
-/** The sheen: brightest at the top edge, fading through the sheet, with a
- * faint weight at the bottom. Even stops at a near-vertical angle. */
-function sheenStops(dark: boolean): HexColor[] {
-  return dark
-    ? ["#ffffff33", "#ffffff12", "#ffffff04", "#0000001f"]
-    : ["#ffffffe6", "#ffffff66", "#ffffff26", "#0b122014"]
-}
-
-/** A cool light source at the top-left corner, the way an acrylic sheet
- * catches a window. */
-function glowStops(dark: boolean): HexColor[] {
-  return dark ? ["#9dc0e033", "#9dc0e014", "#9dc0e000"] : ["#7fa8c829", "#7fa8c80d", "#7fa8c800"]
-}
-
 function glassFrame(dark: boolean, props: UiFrameProps): UiFrameProps {
+  const palette = paletteOf(dark)
   return {
     direction: "col",
-    fill: paletteOf(dark).glass,
+    fill: palette.glass,
     radius: RADIUS,
     borderWidth: 1,
+    border: palette.edge,
+    outline: palette.outline,
+    outlineWidth: 1,
     shadow: "floating",
-    border: paletteOf(dark).edge,
     clip: true,
-    // The whole sheet answers the pointer: no translucency, so the material
-    // is the fill, the layers, and this lift on hover.
-    hover: paletteOf(dark).glassHover,
-    hoverTransition: 0.2,
     ...props,
   }
 }
 
-/** Pinned over the frame's own fill, under the content: the corner glow, the
- * diagonal sheen band, and the bright top edge. These three are the acrylic
- * read — the plugin API has no backdrop blur to borrow. First children, so
- * they never sit over the 刷新 button. */
+// Match codex-meter's cool diagonal tint in light mode. A neutral
+// reflection is enough against the graphite surface in dark mode.
 function acrylicLayers(dark: boolean): UiNode {
-  const palette = paletteOf(dark)
-  return ui.box({ key: "acrylic", pin: { top: 0, left: 0, right: 0, bottom: 0 }, radius: RADIUS }, [
+  const { glint } = paletteOf(dark)
+  const pin = { top: 0, left: 0, right: 0, bottom: 0 }
+  return ui.box({ key: "acrylic", pin, radius: RADIUS }, [
     ui.box({
-      key: "acrylic-glow",
-      pin: { top: 0, left: 0, right: 0, bottom: 0 },
+      key: "acrylic-tint",
+      pin,
       radius: RADIUS,
-      gradient: glowStops(dark),
-      radial: 300,
-      cx: 0.06,
+      gradient: dark
+        ? [glint, "#ffffff00", "#ffffff00"]
+        : ["#59ccbc0d", "#59ccbc00", "#8478d811"],
+      angle: dark ? DARK_ANGLE : LIGHT_ANGLE,
+    }),
+    dark ? null : ui.box({
+      key: "acrylic-glow",
+      pin,
+      radius: RADIUS,
+      gradient: [glint, "#ffffff40", "#ffffff00"],
+      radial: GLINT_RADIUS,
+      cx: 0,
       cy: 0,
     }),
     ui.box({
-      key: "acrylic-sheen",
-      pin: { top: 0, left: 0, right: 0, bottom: 0 },
-      radius: RADIUS,
-      gradient: sheenStops(dark),
-      angle: 160,
+      key: "acrylic-edge",
+      pin: { top: 0, left: RADIUS, right: RADIUS },
+      h: 1,
+      gradient: ["#ffffff00", glint, glint, "#ffffff00"],
+      angle: 90,
     }),
-    ui.box({ key: "acrylic-edge", pin: { top: 0, left: RADIUS, right: RADIUS }, h: 1, radius: 1, fill: palette.edgeTop }),
   ])
 }
 
@@ -352,20 +332,6 @@ function stackedBar(parts: { weight: number; fill: Color }[], height: number, tr
   ])
 }
 
-function legend(items: { label: string; weight: number; fill: Color }[]): UiNode {
-  const column = (entries: typeof items) => ui.col({ grow: 1, w: 0, gap: 6 },
-    entries.map(({ label, weight, fill }) =>
-      ui.row({ key: label, gap: 6, align: "center", w: "full" }, [
-        ui.box({ w: 8, h: 8, radius: 2, fill }),
-        ui.text(label, SMALL_STYLE),
-        ui.box({ grow: 1 }),
-        ui.text(formatTokens(weight), { ...ROW_STYLE, tabular: true, weight: "medium" }),
-      ]),
-    ),
-  )
-  return ui.row({ gap: 24, w: "full" }, [column(items.slice(0, 2)), column(items.slice(2))])
-}
-
 function contextSection(reading: Reading, dark: boolean): UiNode {
   const context = contextView(reading)
   const palette = paletteOf(dark)
@@ -379,12 +345,20 @@ function contextSection(reading: Reading, dark: boolean): UiNode {
   const base = tone === "danger" ? palette.vermilion : tone === "warning" ? palette.amber : palette.context
   const parts = breakdown
     ? [
-        { weight: breakdown.input, fill: base, label: "未缓存" },
-        { weight: breakdown.cacheWrite, fill: `${base}8c` as HexColor, label: "写缓存" },
-        { weight: breakdown.cacheRead, fill: `${base}47` as HexColor, label: "读缓存" },
-        { weight: free, fill: palette.track, label: "剩余" },
+        { weight: breakdown.input, fill: base },
+        { weight: breakdown.cacheWrite, fill: `${base}8c` as HexColor },
+        { weight: breakdown.cacheRead, fill: `${base}47` as HexColor },
+        { weight: free, fill: palette.track },
       ]
     : []
+  // The four absolute shares say little on their own; the number worth
+  // reading is the hit rate: how much of the prompt was served from the
+  // cache. Session-wide, because one step's prompt — a mid-turn
+  // continuation — is almost fully cached and reads 100%. High is
+  // healthy, a thin cache is the news.
+  const hit = cacheHitPercent(reading.detail?.totals)
+  const lastHit = cacheHitPercent(breakdown)
+  const hitInk = hit === null ? palette.rolling : hit < 10 ? palette.vermilion : hit < 30 ? palette.amber : palette.rolling
   return hoverable(dark, [
     ui.col({ gap: 10, w: "full" }, [
       ui.row({ justify: "between", align: "center", w: "full" }, [
@@ -397,7 +371,26 @@ function contextSection(reading: Reading, dark: boolean): UiNode {
       parts.length
         ? stackedBar(parts, 10, palette.track)
         : ui.progressBar({ value: context.percent, max: 100, tone: barToneFor(context.fraction), height: 10, w: "full" }),
-      parts.length ? legend(parts) : null,
+      hit === null
+        ? null
+        : ui.col({ gap: 5, w: "full" }, [
+            ui.row({ justify: "between", align: "center", w: "full" }, [
+              ui.row({ gap: 6, align: "center" }, [
+                ui.icon("archive", { size: 14, color: hitInk }),
+                ui.text("缓存命中率", SMALL_STYLE),
+              ]),
+              ui.text(`${hit.toFixed(2)}%`, { ...ROW_VALUE_STYLE, color: hitInk }),
+            ]),
+            stackedBar([{ weight: hit, fill: hitInk }, { weight: 100 - hit, fill: palette.track }], 6, palette.track),
+            breakdown
+              ? ui.text(
+                  `未缓存 ${formatTokens(breakdown.input)} · 读缓存 ${formatTokens(breakdown.cacheRead)} · 写缓存 ${formatTokens(breakdown.cacheWrite)}${
+                    lastHit === null ? "" : ` · 最近一步 ${lastHit.toFixed(2)}%`
+                  }`,
+                  HINT_STYLE,
+                )
+              : null,
+          ]),
     ]),
   ])
 }
@@ -766,6 +759,30 @@ export default plugin.defineWindow((ctx) => {
           help: "上一轮平均输出速度：从上一条用户消息到最后一条完成回复，输出加推理 token 除以整轮耗时，含工具和网络等待时间",
         },
       ]
+      const totals = reading.detail.totals
+      // Session-wide, not the last step: a mid-turn continuation replays a
+      // fully cached prompt, so a single step's hit rate reads 100%.
+      const hit = cacheHitPercent(totals)
+      const lastHit = cacheHitPercent(reading.detail.lastBreakdown)
+      if (hit !== null) {
+        // The prompt cache share is what the breakdown is really about, so
+        // it takes the toolbar slot the 5h window used to hold. High hits
+        // need no alarm: the identity hue stands; a thin cache is the news.
+        const hitSeverity = (thresholds: [number, number]): Color | null =>
+          hit < thresholds[0] ? palette.vermilion : hit < thresholds[1] ? palette.amber : null
+        metrics.push({
+          id: "cache",
+          label: "缓存",
+          value: `${hit.toFixed(2)}%`,
+          ring: hit,
+          icon: null,
+          hue: hitSeverity([10, 30]) ?? palette.rolling,
+          ink: hitSeverity([10, 30]) ?? "text-strong",
+          help: `会话缓存命中率：本会话全部 prompt token 中从 prompt 缓存读取的占比${
+            lastHit === null ? "" : `；最近一步 ${lastHit.toFixed(2)}%`
+          }`,
+        })
+      }
       if (goUsage) {
         const used = (window: GoWindow) => Math.round(window.percent)
         // The ring colour is the window's identity colour; a low budget
@@ -784,16 +801,6 @@ export default plugin.defineWindow((ctx) => {
             : 100 - used(window) <= LOW_REMAINING_PERCENT
               ? palette.amber
               : "text-strong"
-        metrics.push({
-          id: "go-rolling",
-          label: "5h",
-          value: `${used(goUsage.rolling)}%`,
-          ring: used(goUsage.rolling),
-          icon: null,
-          hue: hueFor(goUsage.rolling, palette.rolling),
-          ink: inkFor(goUsage.rolling),
-          help: "5 小时窗口已用额度",
-        })
         metrics.push({
           id: "go-weekly",
           label: "周",

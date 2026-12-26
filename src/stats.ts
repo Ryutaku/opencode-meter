@@ -37,6 +37,19 @@ export interface PromptBreakdown {
   cacheWrite: number
 }
 
+/** The share of prompt tokens served from the prompt cache, 0..100, for
+ * one prompt's breakdown or a session-wide sum of them. A high share
+ * means most of the prompt was reused from earlier turns; null when
+ * there is no prompt to measure. Measured on one step's breakdown the
+ * figure is flattering — mid-turn continuations replay a fully cached
+ * prompt — so the meter aggregates the session. */
+export function cacheHitPercent(breakdown: PromptBreakdown | null | undefined): number | null {
+  if (!breakdown) return null
+  const total = breakdown.input + breakdown.cacheRead + breakdown.cacheWrite
+  if (total <= 0) return null
+  return (breakdown.cacheRead / total) * 100
+}
+
 /** The last completed turn: the completed assistant messages after the
  * last user message, timed from that user message. */
 export interface TurnDetail {
