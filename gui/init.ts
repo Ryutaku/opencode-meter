@@ -38,6 +38,7 @@ const POPOVER_ID = "usage"
 const TOOLBAR_KEY = "meter-toolbar"
 const POPOVER_WIDTH = 420
 const POPOVER_GAP = 8
+const SHADOW_INSET = 12
 const POLL_INTERVAL_SECONDS = 5
 const REFRESH_DEBOUNCE_MS = 600
 const GO_USAGE_INTERVAL_SECONDS = 60
@@ -107,10 +108,6 @@ function toneForRemaining(percent: number | null): "danger" | "warning" | undefi
   return undefined
 }
 
-function barToneFor(percent: number | null): "danger" | "warning" | "accent" {
-  return toneForRemaining(percent) ?? "accent"
-}
-
 interface ContextView {
   /** Raw used / cap * 100, for the bar. */
   fraction: number
@@ -149,10 +146,10 @@ const DARK_ANGLE = 165
 
 const PALETTE = Object.freeze({
   dark: Object.freeze({
-    glass: "#303030",
+    glass: "#232429",
     sectionHover: "#ffffff08",
     edge: "#ffffff17",
-    outline: "#00000024",
+    outline: "#00000059",
     glint: "#ffffff08",
     hairline: "#ffffff1a",
     track: "#ffffff17",
@@ -168,7 +165,7 @@ const PALETTE = Object.freeze({
     glass: "#fbfcff",
     sectionHover: "#38548c07",
     edge: "#526f9259",
-    outline: "#425a771a",
+    outline: "#425a7759",
     glint: "#ffffffad",
     hairline: "#1b27401a",
     track: "#1b274014",
@@ -202,8 +199,10 @@ function glassFrame(dark: boolean, props: UiFrameProps): UiFrameProps {
   }
 }
 
-// Match codex-meter's cool diagonal tint in light mode. A neutral
-// reflection is enough against the graphite surface in dark mode.
+// The cool diagonal tint follows codex-meter. The panel is a dark
+// graphite sheet, so the tint rides on the panel's base with a fine
+// teal-to-violet shift from top-left to bottom-right; the base itself is
+// a flat deep grey that keeps the surface from going milky.
 function acrylicLayers(dark: boolean): UiNode {
   const { glint } = paletteOf(dark)
   const pin = { top: 0, left: 0, right: 0, bottom: 0 }
@@ -213,10 +212,19 @@ function acrylicLayers(dark: boolean): UiNode {
       pin,
       radius: RADIUS,
       gradient: dark
-        ? [glint, "#ffffff00", "#ffffff00"]
-        : ["#59ccbc0d", "#59ccbc00", "#8478d811"],
+        ? ["#4fd1c516", "#4fd1c500", "#a78bfa14"]
+        : ["#59ccbc1f", "#59ccbc00", "#8478d81d"],
       angle: dark ? DARK_ANGLE : LIGHT_ANGLE,
     }),
+    dark
+      ? ui.box({
+          key: "acrylic-glint",
+          pin,
+          radius: RADIUS,
+          gradient: [glint, "#ffffff00", "#ffffff00"],
+          angle: DARK_ANGLE,
+        })
+      : null,
     dark ? null : ui.box({
       key: "acrylic-glow",
       pin,
@@ -233,6 +241,16 @@ function acrylicLayers(dark: boolean): UiNode {
       gradient: ["#ffffff00", glint, glint, "#ffffff00"],
       angle: 90,
     }),
+  ])
+}
+
+// Keep both shadows inside the host surface. The outer rounded layer casts
+// the soft shadow and the card adds a tighter shadow along its edge.
+function popoverSheet(dark: boolean, children: UiNode[]): UiNode {
+  return ui.col({ w: "full", pad: SHADOW_INSET }, [
+    ui.col({ w: "full", radius: RADIUS, fill: paletteOf(dark).glass, shadow: "overlay" }, [
+      ui.frame(glassFrame(dark, { w: "full", pad: PAD, gap: GAP, shadow: "raised" }), children),
+    ]),
   ])
 }
 
@@ -340,22 +358,10 @@ function contextSection(reading: Reading, dark: boolean): UiNode {
   }
   const tone = toneForRemaining(reading.detail?.contextPercent ?? null)
   const breakdown = reading.detail?.lastBreakdown
-  const cap = reading.detail?.contextCap ?? 0
-  const free = Math.max(0, cap - (reading.detail?.contextUsed ?? 0))
   const base = tone === "danger" ? palette.vermilion : tone === "warning" ? palette.amber : palette.context
-  const parts = breakdown
-    ? [
-        { weight: breakdown.input, fill: base },
-        { weight: breakdown.cacheWrite, fill: `${base}8c` as HexColor },
-        { weight: breakdown.cacheRead, fill: `${base}47` as HexColor },
-        { weight: free, fill: palette.track },
-      ]
-    : []
-  // The four absolute shares say little on their own; the number worth
-  // reading is the hit rate: how much of the prompt was served from the
-  // cache. Session-wide, because one step's prompt — a mid-turn
-  // continuation — is almost fully cached and reads 100%. High is
-  // healthy, a thin cache is the news.
+  // A plain used/free usage bar: this bar answers "how full is the
+  // context", one question. What the used part is made of — the cache
+  // split — belongs to the hit-rate row below, not to this bar.
   const hit = cacheHitPercent(reading.detail?.totals)
   const lastHit = cacheHitPercent(breakdown)
   const hitInk = hit === null ? palette.rolling : hit < 10 ? palette.vermilion : hit < 30 ? palette.amber : palette.rolling
@@ -368,9 +374,17 @@ function contextSection(reading: Reading, dark: boolean): UiNode {
         ]),
         ui.text(`${context.percent}%`, { ...HERO_STYLE, color: toneInk(tone, dark, palette.context) }),
       ]),
-      parts.length
-        ? stackedBar(parts, 10, palette.track)
-        : ui.progressBar({ value: context.percent, max: 100, tone: barToneFor(context.fraction), height: 10, w: "full" }),
+      // stackedBar, not progressBar: the semantic tones would render this
+      // bar in the app's accent blue, the cache row's colour. The context
+      // keeps its own teal (amber / vermilion as the tone tightens).
+      stackedBar(
+        [
+          { weight: context.percent, fill: base },
+          { weight: Math.max(0, 100 - context.percent), fill: palette.track },
+        ],
+        6,
+        palette.track,
+      ),
       hit === null
         ? null
         : ui.col({ gap: 5, w: "full" }, [
@@ -671,7 +685,7 @@ export default plugin.defineWindow((ctx) => {
       const reading = sessionId ? readings.get(sessionId) : undefined
       return view.Memo(`meter-popover:${sessionId ?? "none"}`, `${view.dark}:${changed.Version()}:${sessionId ?? ""}`, () => {
         if (!reading?.detail || reading.detail.completedAt === null) {
-          return ui.frame(glassFrame(view.dark, { w: "full", pad: PAD, gap: 12 }), [
+          return popoverSheet(view.dark, [
             acrylicLayers(view.dark),
             panelHeader(view.dark),
             ui.text("暂无用量数据，等待第一条完成回复。", { size: 13, color: "text-weak" }),
@@ -679,10 +693,10 @@ export default plugin.defineWindow((ctx) => {
         }
         const updated = formatUpdated(reading.detail.completedAt)
         try {
-          // The panel brings its own acrylic sheet: the host popover surface
-          // is translucent, so a bare content stack would let the timeline
-          // read straight through the text.
-          return ui.frame(glassFrame(view.dark, { w: "full", pad: PAD, gap: GAP }), [
+          // The panel brings its own acrylic sheet on a veiled ground: the
+          // host popover surface is translucent, so a bare content stack
+          // would let the timeline read straight through the text.
+          return popoverSheet(view.dark, [
             acrylicLayers(view.dark),
             panelHeader(view.dark, reading.modelLabel, updated),
             rule(view.dark),
@@ -691,7 +705,7 @@ export default plugin.defineWindow((ctx) => {
         } catch (error) {
           // Surface content build failures inside the popover instead of
           // letting the host tear it down silently.
-          return ui.frame(glassFrame(view.dark, { w: "full", pad: PAD, gap: 12 }), [
+          return popoverSheet(view.dark, [
             acrylicLayers(view.dark),
             panelHeader(view.dark),
             ui.text(`详情构建失败：${String(error)}`, { size: 12, color: "status-danger" }),
