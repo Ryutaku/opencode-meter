@@ -1,0 +1,960 @@
+import plugin from "@opencode/plugin"
+import ui from "@opencode/ui"
+import {
+  computeDetailedStats,
+  formatCount,
+  formatDuration,
+  formatTokens,
+  type DetailedMeterStats,
+  type MessageLike,
+} from "../src/stats.ts"
+import {
+  parseInferenceResponse,
+  parseLimitsResponse,
+  type GoUsageState,
+  type GoWindow,
+} from "../src/go-usage.ts"
+
+// Desktop GUI part of opencode-meter. The meter sits inside the composer
+// toolbar as a strip of small rings — one per reading, the arc is the share
+// — and clicking one opens a detail popover anchored above the toolbar. A
+// side panel with the same detail serves /meter.
+//
+// Context and cost come from the host's Sessions service (no HTTP needed);
+// speed and the turn detail need message timestamps, so messages are
+// fetched only when a session's messagesVersion changes. OpenCode Go
+// quota windows come from GET /api/experimental/usage/limits when the
+// location is signed in to a Console workspace, and fall back to
+// https://opencode.ai/inference/go/v1/usage with the plugin's
+// `goApiKey` option when that returns null; the meter then hides the
+// quota section, like codex-meter shows dashes without fresh quota
+// samples. Render callbacks stay synchronous and read the per-session
+// cache; all fetching happens in tasks and signal handlers, then fires
+// `changed` so memos rebuild.
+
+const PANEL_ID = "usage"
+const POPOVER_ID = "usage"
+const TOOLBAR_KEY = "meter-toolbar"
+const POPOVER_WIDTH = 420
+const POPOVER_GAP = 8
+const POLL_INTERVAL_SECONDS = 5
+const REFRESH_DEBOUNCE_MS = 600
+const GO_USAGE_INTERVAL_SECONDS = 60
+const MESSAGE_PAGE_LIMIT = 100
+const HISTORY_LIMIT = 20
+// Context tone follows the *remaining* share, like codex-meter: red when
+// little is left, amber when getting low.
+const CRITICAL_REMAINING_PERCENT = 10
+const LOW_REMAINING_PERCENT = 20
+
+interface Reading {
+  detail: DetailedMeterStats | null
+  /** Session cost from Sessions.Get, authoritative over per-message sums. */
+  cost: number | null
+  modelLabel: string
+}
+
+interface FetchState {
+  messagesVersion: number | null
+  lastFetchAt: number
+  inFlight: boolean
+}
+
+const readings = new Map<string, Reading>()
+const fetchStates = new Map<string, FetchState>()
+
+let goUsage: GoUsageState | null = null
+let goPublished = false
+let goLastFetchAt = 0
+let goInFlight = false
+
+const MINUTE_MS = 60_000
+const HOUR_MS = 60 * MINUTE_MS
+const DAY_MS = 24 * HOUR_MS
+
+/** Countdown text like codex-meter's `remaining()`. */
+function remainingText(milliseconds: number): string {
+  if (milliseconds >= DAY_MS) {
+    return `${Math.floor(milliseconds / DAY_MS)}天 ${Math.floor((milliseconds % DAY_MS) / HOUR_MS)}小时`
+  }
+  if (milliseconds >= HOUR_MS) {
+    return `${Math.floor(milliseconds / HOUR_MS)}小时 ${Math.floor((milliseconds % HOUR_MS) / MINUTE_MS)}分`
+  }
+  return milliseconds >= MINUTE_MS ? `${Math.ceil(milliseconds / MINUTE_MS)}分钟` : "不到一分钟"
+}
+
+function fetchState(sessionID: string): FetchState {
+  let state = fetchStates.get(sessionID)
+  if (!state) {
+    state = { messagesVersion: null, lastFetchAt: 0, inFlight: false }
+    fetchStates.set(sessionID, state)
+  }
+  return state
+}
+
+// --- presentation helpers --------------------------------------------------
+
+function remainingPercent(percent: number): number {
+  return 100 - Math.round(percent)
+}
+
+function toneForRemaining(percent: number | null): "danger" | "warning" | undefined {
+  if (percent === null) return undefined
+  const remaining = remainingPercent(percent)
+  if (remaining <= CRITICAL_REMAINING_PERCENT) return "danger"
+  if (remaining <= LOW_REMAINING_PERCENT) return "warning"
+  return undefined
+}
+
+function barToneFor(percent: number | null): "danger" | "warning" | "accent" {
+  return toneForRemaining(percent) ?? "accent"
+}
+
+interface ContextView {
+  /** Raw used / cap * 100, for the bar. */
+  fraction: number
+  percent: number
+  /** "184k / 524k". */
+  tokens: string
+}
+
+function contextView(reading: Reading): ContextView | null {
+  const detail = reading.detail
+  if (!detail || detail.contextPercent === null || detail.contextUsed === null || detail.contextCap === null) {
+    return null
+  }
+  return {
+    fraction: detail.contextPercent,
+    percent: Math.round(detail.contextPercent),
+    tokens: `${formatTokens(detail.contextUsed)} / ${formatTokens(detail.contextCap)}`
+  }
+}
+
+function formatUpdated(completedAt: number | null): string {
+  if (completedAt === null) return ""
+  // The plugin sandbox has limited Intl: toLocaleString falls back to a
+  // raw ISO string, so format the clock by hand.
+  const d = new Date(completedAt)
+  const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`)
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+// The panel is a solid acrylic sheet: no translucency at all, since the
+// plugin API draws only a node's own surface and cannot sample the pixels
+// behind it — a see-through sheet would just put the timeline under the
+// text. The material is the fill plus its own light: a cool light source at
+// the top-left corner, a diagonal sheen band, a bright top edge, and a
+// hover lift, with the floating shadow under it.
+//
+// The palette is the panel's own: the host's semantic tokens are neutral
+// greys, and this panel's whole job is showing budgets, so color carries
+// data. The rule is one hue per metric, taken from this table by both
+// surfaces — the context teal, the speed violet, and the sky / green /
+// slate of the 5-hour, weekly and monthly windows. A hue therefore never means two
+// things, and a ring in the toolbar and the matching row in the panel are
+// the same color by construction. Amber and vermilion are reserved for
+// "this budget is running out" and override a metric's hue; text stays on
+// the host's ink tokens so contrast stays the host's. Within one metric,
+// its own hue is graded by strength (the prompt bar's cache layers), so a
+// section never turns into a rainbow.
+const RADIUS = 16
+
+const PALETTE = Object.freeze({
+  dark: Object.freeze({
+    glass: "#1b2330",
+    glassHover: "#232d3d",
+    sectionHover: "#ffffff12",
+    edge: "#ffffff59",
+    edgeTop: "#ffffff6b",
+    hairline: "#ffffff1a",
+    track: "#ffffff17",
+    context: "#4fd1c5",
+    speed: "#a78bfa",
+    rolling: "#6cb6f5",
+    weekly: "#79cf9a",
+    monthly: "#94a9d6",
+    amber: "#f2b23e",
+    vermilion: "#f0776f",
+  }),
+  light: Object.freeze({
+    glass: "#f7faff",
+    glassHover: "#ffffff",
+    sectionHover: "#1b27400e",
+    edge: "#1b274040",
+    edgeTop: "#1b274026",
+    hairline: "#1b27401a",
+    track: "#1b274014",
+    context: "#0d9488",
+    speed: "#6d5ae0",
+    rolling: "#0b7ec4",
+    weekly: "#14804a",
+    monthly: "#35568f",
+    amber: "#c07a10",
+    vermilion: "#d5453c",
+  }),
+})
+
+function paletteOf(dark: boolean) {
+  return dark ? PALETTE.dark : PALETTE.light
+}
+
+/** The sheen: brightest at the top edge, fading through the sheet, with a
+ * faint weight at the bottom. Even stops at a near-vertical angle. */
+function sheenStops(dark: boolean): HexColor[] {
+  return dark
+    ? ["#ffffff33", "#ffffff12", "#ffffff04", "#0000001f"]
+    : ["#ffffffe6", "#ffffff66", "#ffffff26", "#0b122014"]
+}
+
+/** A cool light source at the top-left corner, the way an acrylic sheet
+ * catches a window. */
+function glowStops(dark: boolean): HexColor[] {
+  return dark ? ["#9dc0e033", "#9dc0e014", "#9dc0e000"] : ["#7fa8c829", "#7fa8c80d", "#7fa8c800"]
+}
+
+function glassFrame(dark: boolean, props: UiFrameProps): UiFrameProps {
+  return {
+    direction: "col",
+    fill: paletteOf(dark).glass,
+    radius: RADIUS,
+    borderWidth: 1,
+    shadow: "floating",
+    border: paletteOf(dark).edge,
+    clip: true,
+    // The whole sheet answers the pointer: no translucency, so the material
+    // is the fill, the layers, and this lift on hover.
+    hover: paletteOf(dark).glassHover,
+    hoverTransition: 0.2,
+    ...props,
+  }
+}
+
+/** Pinned over the frame's own fill, under the content: the corner glow, the
+ * diagonal sheen band, and the bright top edge. These three are the acrylic
+ * read — the plugin API has no backdrop blur to borrow. First children, so
+ * they never sit over the 刷新 button. */
+function acrylicLayers(dark: boolean): UiNode {
+  const palette = paletteOf(dark)
+  return ui.box({ key: "acrylic", pin: { top: 0, left: 0, right: 0, bottom: 0 }, radius: RADIUS }, [
+    ui.box({
+      key: "acrylic-glow",
+      pin: { top: 0, left: 0, right: 0, bottom: 0 },
+      radius: RADIUS,
+      gradient: glowStops(dark),
+      radial: 300,
+      cx: 0.06,
+      cy: 0,
+    }),
+    ui.box({
+      key: "acrylic-sheen",
+      pin: { top: 0, left: 0, right: 0, bottom: 0 },
+      radius: RADIUS,
+      gradient: sheenStops(dark),
+      angle: 160,
+    }),
+    ui.box({ key: "acrylic-edge", pin: { top: 0, left: RADIUS, right: RADIUS }, h: 1, radius: 1, fill: palette.edgeTop }),
+  ])
+}
+
+// --- detail sections, shared by the popover and the side panel -------------
+//
+// The context section leads with a bar split into the parts a prompt is
+// actually made of — that split is the thing being measured, where a ring
+// around a duplicate of the same percentage said nothing. The Go windows
+// share one column grid so the three of them compare against each other.
+
+/** Go table columns: shared by the header row and the window rows. */
+const GO_LABEL_W = 62
+const GO_PCT_W = 52
+const GO_RESET_W = 82
+
+/** Frame rhythm: the panel is meant to breathe. */
+const PAD = 20
+const GAP = 10
+const SPEED_ICON = "waveform"
+
+const TITLE_STYLE = Object.freeze({ size: 15, weight: "semibold" as const, color: "text-strong" as const })
+const HERO_STYLE = Object.freeze({ size: 26, weight: "semibold" as const, lineHeight: 30, tabular: true })
+const SECTION_LABEL_STYLE = Object.freeze({ size: 13, weight: "semibold" as const, color: "text-strong" as const })
+const ROW_STYLE = Object.freeze({ size: 12, color: "text-base" as const })
+const ROW_VALUE_STYLE = Object.freeze({ size: 13, weight: "semibold" as const, tabular: true })
+const HINT_STYLE = Object.freeze({ size: 11, color: "text-weak" as const })
+const SMALL_STYLE = Object.freeze({ size: 12, color: "text-weak" as const })
+
+function toneInk(tone: "danger" | "warning" | undefined, dark: boolean, healthy: Color): Color {
+  const palette = paletteOf(dark)
+  return tone === "danger" ? palette.vermilion : tone === "warning" ? palette.amber : healthy
+}
+
+/** The pointer feedback on a section: nothing at rest, a soft tint under the
+ * cursor. `mx` pulls the tint out past the frame's padding so the band reads
+ * as the panel lighting up, while the content stays aligned. */
+function hoverable(dark: boolean, children: UiNode[]): UiNode {
+  return ui.box(
+    {
+      radius: 12,
+      mx: -10,
+      px: 10,
+      py: 8,
+      fill: "#00000000",
+      hover: paletteOf(dark).sectionHover,
+      hoverTransition: 0.2,
+    },
+    children,
+  )
+}
+
+function rule(dark: boolean): UiNode {
+  return ui.divider({ color: paletteOf(dark).hairline })
+}
+
+function metricLabel(icon: BuiltinIconName, label: string, color: Color, help?: string): UiNode {
+  return ui.row({ gap: 7, align: "center" }, [
+    ui.icon(icon, { size: 16, color }),
+    ui.text(label, { ...SECTION_LABEL_STYLE, help }),
+  ])
+}
+
+function panelHeader(dark: boolean, model?: string, updated?: string, refresh?: () => void): UiNode {
+  const ink = paletteOf(dark).context
+  return ui.row({ w: "full", gap: 10, align: "center" }, [
+    ui.row({ w: 34, h: 34, radius: 10, fill: `${ink}1a`, align: "center", justify: "center" }, [
+      ui.icon("window-analytics", { size: 20, color: ink }),
+    ]),
+    ui.col({ grow: 1, shrink: true, minW: 0, gap: 2 }, [
+      ui.text("用量详情", TITLE_STYLE),
+      model ? ui.text(model, { ...HINT_STYLE, truncate: true, help: model }) : null,
+    ]),
+    updated ? ui.row({ gap: 5, align: "center" }, [
+      ui.icon("clock", { size: 13, color: "icon-weak" }),
+      ui.text(updated, { ...HINT_STYLE, tabular: true, help: "上次更新时间" }),
+    ]) : null,
+    refresh ? ui.iconButton({ icon: "refresh", label: "刷新", size: "small", onPress: refresh }) : null,
+  ])
+}
+
+function section(title: UiNode, aside: UiNode | null, children: UiNode[]): UiNode {
+  return ui.col({ gap: 10, w: "full" }, [
+    ui.row({ justify: "between", align: "center", w: "full" }, [title, aside]),
+    ...children,
+  ])
+}
+
+/** A bar split into weighted parts across the full width. */
+function stackedBar(parts: { weight: number; fill: Color }[], height: number, track: Color): UiNode {
+  const visible = parts.filter((part) => part.weight > 0)
+  const total = visible.reduce((sum, part) => sum + part.weight, 0)
+  return ui.box({ w: "full", h: height, radius: Math.round(height / 2), fill: track, clip: true }, [
+    ui.row(
+      { w: "full", h: "full" },
+      visible.map((part, index) => ui.box({ key: `seg${index}`, grow: part.weight / total, h: "full", fill: part.fill })),
+    ),
+  ])
+}
+
+function legend(items: { label: string; weight: number; fill: Color }[]): UiNode {
+  const column = (entries: typeof items) => ui.col({ grow: 1, w: 0, gap: 6 },
+    entries.map(({ label, weight, fill }) =>
+      ui.row({ key: label, gap: 6, align: "center", w: "full" }, [
+        ui.box({ w: 8, h: 8, radius: 2, fill }),
+        ui.text(label, SMALL_STYLE),
+        ui.box({ grow: 1 }),
+        ui.text(formatTokens(weight), { ...ROW_STYLE, tabular: true, weight: "medium" }),
+      ]),
+    ),
+  )
+  return ui.row({ gap: 24, w: "full" }, [column(items.slice(0, 2)), column(items.slice(2))])
+}
+
+function contextSection(reading: Reading, dark: boolean): UiNode {
+  const context = contextView(reading)
+  const palette = paletteOf(dark)
+  if (!context) {
+    return section(metricLabel("brain", "上下文", palette.context), null, [ui.text("等待上下文统计", ROW_STYLE)])
+  }
+  const tone = toneForRemaining(reading.detail?.contextPercent ?? null)
+  const breakdown = reading.detail?.lastBreakdown
+  const cap = reading.detail?.contextCap ?? 0
+  const free = Math.max(0, cap - (reading.detail?.contextUsed ?? 0))
+  const base = tone === "danger" ? palette.vermilion : tone === "warning" ? palette.amber : palette.context
+  const parts = breakdown
+    ? [
+        { weight: breakdown.input, fill: base, label: "未缓存" },
+        { weight: breakdown.cacheWrite, fill: `${base}8c` as HexColor, label: "写缓存" },
+        { weight: breakdown.cacheRead, fill: `${base}47` as HexColor, label: "读缓存" },
+        { weight: free, fill: palette.track, label: "剩余" },
+      ]
+    : []
+  return hoverable(dark, [
+    ui.col({ gap: 10, w: "full" }, [
+      ui.row({ justify: "between", align: "center", w: "full" }, [
+        ui.row({ gap: 10, align: "center", wrap: true, shrink: true }, [
+          metricLabel("brain", "上下文", base),
+          ui.text(context.tokens, { ...SMALL_STYLE, tabular: true }),
+        ]),
+        ui.text(`${context.percent}%`, { ...HERO_STYLE, color: toneInk(tone, dark, palette.context) }),
+      ]),
+      parts.length
+        ? stackedBar(parts, 10, palette.track)
+        : ui.progressBar({ value: context.percent, max: 100, tone: barToneFor(context.fraction), height: 10, w: "full" }),
+      parts.length ? legend(parts) : null,
+    ]),
+  ])
+}
+
+function costText(cost: number | null): string {
+  if (cost === null || cost <= 0) return "—"
+  if (cost < 0.00005) return "< $0.0001"
+  return `$${cost.toFixed(4)}`
+}
+
+function stat(label: string, value: string): UiNode {
+  return ui.col({ gap: 3 }, [
+    ui.text(label, HINT_STYLE),
+    ui.text(value, { ...ROW_VALUE_STYLE, color: "text-base" }),
+  ])
+}
+
+function speedSection(reading: Reading, dark: boolean): UiNode | null {
+  const detail = reading.detail
+  if (!detail) return null
+  const speed = detail.speed
+  const palette = paletteOf(dark)
+  const last = detail.last
+  if (!last && speed == null) {
+    if (reading.cost == null || reading.cost <= 0) return null
+    return ui.row({ justify: "between", align: "center", w: "full" }, [
+      metricLabel("speech-bubble", "会话累计费用", palette.speed),
+      ui.text(costText(reading.cost), ROW_VALUE_STYLE),
+    ])
+  }
+  return hoverable(dark, [
+    ui.col({ gap: 10, w: "full" }, [
+      ui.row({ justify: "between", align: "center", w: "full" }, [
+        metricLabel(SPEED_ICON, "上一轮速度", palette.speed, "生成和推理 token 除以整轮耗时，含工具和网络等待时间"),
+        ui.rich([
+          { text: speed?.toFixed(1) ?? "—", size: 26, weight: "semibold", color: palette.speed },
+          { text: " tok/s", size: 13, color: "text-weaker" },
+        ]),
+      ]),
+      last
+        ? ui.row({ justify: "between", wrap: true, gap: 8, w: "full" }, [
+            stat("生成 token", formatCount(last.generated)),
+            stat("用时", formatDuration(last.elapsedSeconds)),
+            stat("本轮费用", costText(last.cost)),
+            stat("会话累计", costText(reading.cost)),
+          ])
+        : null,
+    ]),
+  ])
+}
+
+function goColumns(text: string, style: UiTextProps, key?: string): UiNode {
+  return ui.text(text, { ...style, w: GO_PCT_W, textAlign: "end", shrink: true, key })
+}
+
+function goResetColumns(text: string, style: UiTextProps): UiNode {
+  return ui.text(text, { ...style, w: GO_RESET_W, textAlign: "end", noWrap: true, shrink: true })
+}
+
+function goRow(label: string, window: GoWindow, hue: HexColor, dark: boolean): UiNode {
+  const palette = paletteOf(dark)
+  const now = Date.now()
+  // The panel and the toolbar ring say the same number for the same window,
+  // so both speak in the used share.
+  const used = Math.min(100, Math.max(0, window.percent))
+  const remaining = 100 - used
+  const expired = window.resetsAt <= now
+  const low = remaining <= CRITICAL_REMAINING_PERCENT
+  const tight = remaining <= LOW_REMAINING_PERCENT
+  const ink = expired || low ? palette.vermilion : tight ? palette.amber : "text-strong"
+  const barHue = expired ? palette.track : low ? palette.vermilion : tight ? palette.amber : hue
+  return ui.row({ gap: 12, align: "center", w: "full" }, [
+    ui.row({ gap: 7, align: "center", w: GO_LABEL_W, shrink: true }, [
+      ui.box({ w: 6, h: 6, radius: 3, fill: barHue }),
+      ui.text(label, { ...ROW_STYLE, shrink: true, truncate: true }),
+    ]),
+    ui.box(
+      { grow: 1, minW: 24 },
+      [stackedBar([{ weight: used, fill: barHue }, { weight: remaining, fill: palette.track }], 8, palette.track)],
+    ),
+    goColumns(expired ? "—" : `${Math.floor(used)}%`, {
+      ...ROW_VALUE_STYLE,
+      color: ink,
+    }),
+    goResetColumns(
+      expired ? "等待更新" : window.limited ? "已限流" : remainingText(window.resetsAt - now),
+      window.limited || expired ? { ...HINT_STYLE, color: palette.vermilion } : HINT_STYLE,
+    ),
+  ])
+}
+
+function goSection(dark: boolean): UiNode | null {
+  if (!goUsage) return null
+  const palette = paletteOf(dark)
+  return hoverable(dark, [
+    section(
+      metricLabel("cube", "OpenCode Go", palette.rolling),
+      ui.row({ gap: 12, align: "center" }, [
+        goColumns("已用", HINT_STYLE),
+        goResetColumns("重置", { ...HINT_STYLE, textAlign: "end" }),
+      ]),
+      [
+        goRow("5 小时", goUsage.rolling, palette.rolling, dark),
+        goRow("每周", goUsage.weekly, palette.weekly, dark),
+        goRow("每月", goUsage.monthly, palette.monthly, dark),
+      ],
+    ),
+  ])
+}
+
+function detailSections(reading: Reading, dark: boolean): UiNode[] {
+  const sections: UiNode[] = [contextSection(reading, dark)]
+  const speed = speedSection(reading, dark)
+  if (speed) sections.push(rule(dark), speed)
+  const go = goSection(dark)
+  if (go) sections.push(rule(dark), go)
+  return sections
+}
+
+export default plugin.defineWindow((ctx) => {
+  const Sessions = ctx.GetService("Sessions")
+  const Models = ctx.GetService("Models")
+  const Server = ctx.GetService("Server")
+  const Http = ctx.GetService("Http")
+  const Popover = ctx.GetService("Popover")
+  const Layout = ctx.GetService("Layout")
+  const changed = ctx.CreateSignal()
+  let disposed = false
+
+  function lookupCap(session: Session): number | undefined {
+    const providerID = session.usageProviderId ?? session.providerId
+    const modelID = session.usageModelId ?? session.modelId
+    if (!providerID || !modelID) return undefined
+    try {
+      const cap = Models.Get(providerID, modelID).contextLimit
+      return typeof cap === "number" && cap > 0 ? cap : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  function modelLabelOf(session: Session): string {
+    const providerID = session.usageProviderId ?? session.providerId
+    const modelID = session.usageModelId ?? session.modelId
+    if (!modelID) return ""
+    return providerID ? `${providerID}/${modelID}` : modelID
+  }
+
+  function usageReading(session: Session, previous: Reading | undefined): Reading {
+    // Keep the last detailed reading while a turn is in progress; the
+    // Sessions service alone cannot give speed or a turn breakdown.
+    return {
+      detail: previous?.detail ?? null,
+      cost: typeof session.cost === "number" && Number.isFinite(session.cost) ? session.cost : (previous?.cost ?? null),
+      modelLabel: modelLabelOf(session) || previous?.modelLabel || "",
+    }
+  }
+
+  async function refresh(sessionID: string, force = false): Promise<void> {
+    const state = fetchState(sessionID)
+    if (state.inFlight) return
+    const now = Date.now()
+    if (!force && now - state.lastFetchAt < REFRESH_DEBOUNCE_MS) return
+    const session = Sessions.Get(sessionID)
+    if (!session) return
+    state.lastFetchAt = now
+    const previous = readings.get(sessionID)
+    readings.set(sessionID, usageReading(session, previous))
+    changed.Fire()
+
+    // Speed and the turn detail need the recent messages; only fetch
+    // when they actually changed.
+    if (!force && session.messagesVersion === state.messagesVersion) return
+    state.inFlight = true
+    try {
+      const res = await Server.RequestAsync(
+        "GET",
+        `/api/session/${Server.EncodeUri(sessionID)}/message?order=desc&limit=${MESSAGE_PAGE_LIMIT}`,
+      )
+      const data = res.ok ? res.json?.data : undefined
+      if (Array.isArray(data)) {
+        state.messagesVersion = session.messagesVersion
+        const detail = computeDetailedStats([...data].reverse() as MessageLike[], lookupCap(session))
+        if (detail.completedAt !== null) {
+          readings.set(sessionID, {
+            detail,
+            cost: typeof session.cost === "number" && Number.isFinite(session.cost) ? session.cost : (previous?.cost ?? null),
+            modelLabel: modelLabelOf(session) || previous?.modelLabel || "",
+          })
+          changed.Fire()
+        }
+      }
+    } catch {
+      // Keep the last good reading; the next refresh retries.
+    } finally {
+      state.inFlight = false
+    }
+  }
+
+  async function fetchGoUsage(): Promise<void> {
+    if (goInFlight || Date.now() - goLastFetchAt < GO_USAGE_INTERVAL_SECONDS * 1000) return
+    goInFlight = true
+    goLastFetchAt = Date.now()
+    try {
+      const res = await Server.RequestAsync("GET", "/api/experimental/usage/limits")
+      let parsed = res.ok ? parseLimitsResponse(res.json) : null
+      if (!parsed) {
+        // Fall back to the inference endpoint, which needs only the Go
+        // API key from the plugin's `goApiKey` option.
+        const key = ctx.options.goApiKey
+        if (typeof key === "string" && key.trim()) {
+          const direct = await Http.FetchAsync({
+            url: "https://opencode.ai/inference/go/v1/usage",
+            method: "GET",
+            headers: { Authorization: `Bearer ${key.trim()}` },
+          })
+          if (direct.ok) parsed = parseInferenceResponse(direct.json)
+        }
+      }
+      if (parsed) {
+        goUsage = parsed
+        Models.SetGoUsage({
+          rolling: parsed.rolling,
+          weekly: parsed.weekly,
+          monthly: parsed.monthly,
+        })
+        goPublished = true
+      } else if (goPublished) {
+        Models.SetGoUsage()
+        goPublished = false
+        goUsage = null
+      } else {
+        goUsage = null
+      }
+      changed.Fire()
+    } catch {
+      // Keep the last quota sample; the next interval retries.
+    } finally {
+      goInFlight = false
+    }
+  }
+
+  function scheduleRefresh(sessionID: string, force = false): void {
+    if (disposed) return
+    task.spawn(async () => {
+      await task.wait(REFRESH_DEBOUNCE_MS / 1000)
+      if (!disposed) await refresh(sessionID, force)
+    })
+  }
+
+  Sessions.Changed.Connect((session) => scheduleRefresh(session.id))
+  Sessions.RoutedChanged.Connect((session) => {
+    if (session) scheduleRefresh(session.id, true)
+  })
+  ctx.Disposing.Connect(() => {
+    disposed = true
+  })
+
+  // Fallback poll for the routed session, in case an event is missed.
+  task.spawn(async () => {
+    while (!disposed) {
+      await task.wait(POLL_INTERVAL_SECONDS)
+      const routed = Sessions.Routed()
+      if (routed) await refresh(routed.id)
+      await fetchGoUsage()
+    }
+  })
+  task.spawn(async () => {
+    await fetchGoUsage()
+  })
+
+  ctx.AddPopover<{ sessionId?: string }>({
+    id: POPOVER_ID,
+    title: "用量详情",
+    width: POPOVER_WIDTH,
+    render: (view, props) => {
+      const sessionId = props.data?.sessionId ?? Sessions.Routed()?.id
+      const reading = sessionId ? readings.get(sessionId) : undefined
+      return view.Memo(`meter-popover:${sessionId ?? "none"}`, `${view.dark}:${changed.Version()}:${sessionId ?? ""}`, () => {
+        if (!reading?.detail || reading.detail.completedAt === null) {
+          return ui.frame(glassFrame(view.dark, { w: "full", pad: PAD, gap: 12 }), [
+            acrylicLayers(view.dark),
+            panelHeader(view.dark),
+            ui.text("暂无用量数据，等待第一条完成回复。", { size: 13, color: "text-weak" }),
+          ])
+        }
+        const updated = formatUpdated(reading.detail.completedAt)
+        try {
+          // The panel brings its own acrylic sheet: the host popover surface
+          // is translucent, so a bare content stack would let the timeline
+          // read straight through the text.
+          return ui.frame(glassFrame(view.dark, { w: "full", pad: PAD, gap: GAP }), [
+            acrylicLayers(view.dark),
+            panelHeader(view.dark, reading.modelLabel, updated),
+            rule(view.dark),
+            ...detailSections(reading, view.dark),
+          ])
+        } catch (error) {
+          // Surface content build failures inside the popover instead of
+          // letting the host tear it down silently.
+          return ui.frame(glassFrame(view.dark, { w: "full", pad: PAD, gap: 12 }), [
+            acrylicLayers(view.dark),
+            panelHeader(view.dark),
+            ui.text(`详情构建失败：${String(error)}`, { size: 12, color: "status-danger" }),
+          ])
+        }
+      })
+    },
+  })
+
+  // Inline in the composer toolbar, before its spacer: a ring per reading,
+  // each a button in its own right, so a press has an anchor to open the
+  // detail popover against.
+  ctx.AddSlot({
+    id: "meter",
+    at: "composer.toolbar",
+    order: 10,
+    render: (view, props) => {
+      const sessionId = props.sessionId
+      if (!sessionId) return null
+      const reading = readings.get(sessionId)
+      if (!reading?.detail || reading.detail.completedAt === null) return null
+      const context = contextView(reading)
+      const speed = reading.detail.speed
+      const palette = paletteOf(view.dark)
+      const tone = toneForRemaining(reading.detail.contextPercent)
+      // The toolbar row reads like an instrument strip: one small ring per
+      // reading in its own hue, so the arc carries the share and the number
+      // next to it stays readable. The Go rings show the *used* share, the
+      // way the reference does; the panel is the one that shows what is left.
+      // Keep the slot root separate from its anchors. A press has no
+      // viewport coordinates, so center on the specific metric pressed.
+      const metrics: {
+        id: string
+        label: string | null
+        value: string
+        /** The arc of a share; null for figures that are not a share. */
+        ring: number | null
+        /** A glyph for a figure with no arc to draw, e.g. a rate. */
+        icon: IconName | null
+        /** The metric's hue, shared with the matching row in the panel. */
+        hue: Color
+        /** The number's ink: severity at a low budget, otherwise the metric. */
+        ink: Color
+        help: string
+      }[] = [
+        {
+          id: "context",
+          label: "上下文已用",
+          value: context ? `${context.percent}%` : formatTokens(reading.detail.contextUsed),
+          ring: context ? context.percent : null,
+          icon: null,
+          hue: tone === "danger" ? palette.vermilion : tone === "warning" ? palette.amber : palette.context,
+          ink: toneInk(tone, view.dark, "text-strong"),
+          help: "最近一条完成回复的 prompt token 占模型上下文窗口的比例",
+        },
+        {
+          // A rate has no share to draw, so speed carries no ring.
+          id: "speed",
+          label: null,
+          value: `${speed == null ? "—" : speed.toFixed(1)} tok/s`,
+          ring: null,
+          icon: SPEED_ICON,
+          hue: palette.speed,
+          ink: palette.speed,
+          help: "上一轮平均输出速度：从上一条用户消息到最后一条完成回复，输出加推理 token 除以整轮耗时，含工具和网络等待时间",
+        },
+      ]
+      if (goUsage) {
+        const used = (window: GoWindow) => Math.round(window.percent)
+        // The ring colour is the window's identity colour; a low budget
+        // overrides it. Exactly the rule the panel rows use.
+        const hueFor = (window: GoWindow, identity: HexColor) =>
+          100 - used(window) <= CRITICAL_REMAINING_PERCENT
+            ? palette.vermilion
+            : 100 - used(window) <= LOW_REMAINING_PERCENT
+              ? palette.amber
+              : identity
+        // The figure turns amber / vermilion on the same thresholds as its
+        // ring, so a low window is unmistakable in the strip.
+        const inkFor = (window: GoWindow) =>
+          window.resetsAt <= Date.now() || 100 - used(window) <= CRITICAL_REMAINING_PERCENT
+            ? palette.vermilion
+            : 100 - used(window) <= LOW_REMAINING_PERCENT
+              ? palette.amber
+              : "text-strong"
+        metrics.push({
+          id: "go-rolling",
+          label: "5h",
+          value: `${used(goUsage.rolling)}%`,
+          ring: used(goUsage.rolling),
+          icon: null,
+          hue: hueFor(goUsage.rolling, palette.rolling),
+          ink: inkFor(goUsage.rolling),
+          help: "5 小时窗口已用额度",
+        })
+        metrics.push({
+          id: "go-weekly",
+          label: "周",
+          value: `${used(goUsage.weekly)}%`,
+          ring: used(goUsage.weekly),
+          icon: null,
+          hue: hueFor(goUsage.weekly, palette.weekly),
+          ink: inkFor(goUsage.weekly),
+          help: "每周窗口已用额度",
+        })
+        metrics.push({
+          id: "go-monthly",
+          label: "月",
+          value: `${used(goUsage.monthly)}%`,
+          ring: used(goUsage.monthly),
+          icon: null,
+          hue: hueFor(goUsage.monthly, palette.monthly),
+          ink: inkFor(goUsage.monthly),
+          help: "每月窗口已用额度",
+        })
+      }
+      if (reading.cost !== null && reading.cost >= 0.001) {
+        metrics.push({
+          id: "cost",
+          label: null,
+          value: `$${reading.cost.toFixed(3)}`,
+          ring: null,
+          icon: null,
+          hue: "text-strong",
+          ink: "text-strong",
+          help: "会话累计费用",
+        })
+      }
+      // Polls update the detail even when the toolbar is unchanged. Keep
+      // the pressed element alive across those refreshes.
+      const version = `${view.dark}|` + metrics.map(({ id, value, ring }) => `${id}=${value}:${ring ?? "-"}`).join("|")
+      return view.Memo(`${TOOLBAR_KEY}:${sessionId}`, version, () => {
+        return ui.row(
+          { align: "center", gap: 10 },
+          metrics.map((metric) => {
+            const key = `${TOOLBAR_KEY}:${sessionId}:${metric.id}`
+            return ui.row(
+              {
+                key,
+                role: "button",
+                focusable: true,
+                cursor: "pointer",
+                help: metric.help,
+                menuTrigger: true,
+                gap: 5,
+                align: "center",
+                // The trigger lights up under the pointer: a fill, and the
+                // label comes up, so it reads as clickable. Kept tight so the
+                // strip reads as one group of figures.
+                px: 4,
+                radius: 7,
+                hover: "surface-hover",
+                press: "surface-press",
+                hoverTransition: 0.15,
+                hoverGroup: true,
+                onPress: view.Handler(() => {
+                  Popover.Toggle({
+                    id: POPOVER_ID,
+                    anchorKey: key,
+                    triggerKey: key,
+                    side: "top",
+                    align: "center",
+                    gap: POPOVER_GAP,
+                    data: { sessionId },
+                  })
+                }),
+              },
+              [
+                metric.icon
+                  ? ui.icon(metric.icon, { size: 14, color: metric.hue })
+                  : metric.ring === null
+                    ? null
+                    : ui.progressCircle({
+                      key: `${key}-ring`,
+                      percentage: metric.ring,
+                      appearance: "compact",
+                      size: 14,
+                      strokeWidth: 2,
+                        track: palette.track,
+                        progress: metric.hue,
+                      }),
+                metric.label ? ui.text(metric.label, { size: 13, color: "text-weak", hoverGroupColor: "text-base" }) : null,
+                ui.text(metric.value, {
+                  size: 13,
+                  weight: "medium",
+                  color: metric.ink,
+                  tabular: true,
+                }),
+              ],
+            )
+          }),
+        )
+      })
+    },
+  })
+
+  ctx.AddPanel({
+    id: PANEL_ID,
+    title: "用量详情",
+    description: "上下文占用构成和 OpenCode Go 额度，桌面右侧面板另画最近二十轮的上下文走势",
+    mobile: { title: "用量详情", order: 10, kind: "drawer" },
+    render: (view, props) => {
+      const reading = readings.get(props.sessionId)
+      return view.Memo(`meter-panel:${props.sessionId}`, `${view.dark}:${changed.Version()}:${props.sessionId}`, () => {
+        if (!reading?.detail || reading.detail.completedAt === null) {
+          return ui.frame(glassFrame(view.dark, { w: "full", pad: PAD, gap: 12 }), [
+            acrylicLayers(view.dark),
+            panelHeader(view.dark),
+            ui.text("暂无用量数据，等待第一条完成回复。", { size: 13, color: "text-weak" }),
+          ])
+        }
+        const updated = formatUpdated(reading.detail.completedAt)
+        return ui.frame(glassFrame(view.dark, { w: "full", pad: PAD, gap: GAP }), [
+          acrylicLayers(view.dark),
+          panelHeader(view.dark, reading.modelLabel, updated, () => {
+            task.spawn(async () => {
+              await refresh(props.sessionId, true)
+            })
+          }),
+          rule(view.dark),
+          ...detailSections(reading, view.dark),
+          reading.detail.history.length >= 2
+            ? ui.col({ w: "full" }, [
+                rule(view.dark),
+                hoverable(view.dark, [
+                  section(metricLabel("arrow-up-right", "上下文走势", paletteOf(view.dark).context), null, [
+                    ui.chart({
+                      kind: "sparkline",
+                      w: "full",
+                      h: 48,
+                      series: [
+                        {
+                          name: "上下文 token",
+                          color: paletteOf(view.dark).context,
+                          values: reading.detail.history.slice(-HISTORY_LIMIT).map((point) => point.contextUsed),
+                        },
+                      ],
+                    }),
+                  ]),
+                ]),
+              ])
+            : null,
+        ])
+      })
+    },
+  })
+
+  ctx.AddCommand({
+    id: "usage",
+    title: "用量详情",
+    description: "打开上下文占用构成、OpenCode Go 额度和上下文走势的详情面板",
+    keywords: "meter usage tokens cost 上下文 用量 费用",
+    slash: { name: "meter" },
+    requiresSession: true,
+    run: () => {
+      Layout.OpenPanel(PANEL_ID)
+    },
+  })
+})

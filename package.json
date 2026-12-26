@@ -1,0 +1,34 @@
+{
+  "name": "opencode-meter",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "OpenCode meter: context usage, last-turn speed and session cost, in the TUI prompt footer and the Desktop composer pill and usage panel.",
+  "files": [
+    "index.ts",
+    "tui.tsx",
+    "src",
+    "icons",
+    "gui",
+    "plugin.toml"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "typecheck:gui": "tsc -p gui/tsconfig.json",
+    "test": "tsx --test src/stats.test.ts src/go-usage.test.ts"
+  },
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  },
+  "devDependencies": {
+    "@opentui/core": "^0.9.19",
+    "@opentui/solid": "^0.9.19",
+    "solid-js": "^1.9.12",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -1,0 +1,8 @@
+#:schema ./node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "opencode-meter"
+name = "OpenCode Meter"
+version = "0.1.0"
+contract = "1.23"
+entry = "gui/init.ts"
+description = "上下文占用、上一轮平均输出速度、OpenCode Go 额度（5 小时/周/月）和会话费用：工具栏显示读数，详情面板显示上下文构成与 Go 额度"
+capabilities = ["network", "windows"]
