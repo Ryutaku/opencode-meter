@@ -438,7 +438,7 @@ function speedSection(reading: Reading, dark: boolean): UiNode | null {
   return hoverable(dark, [
     ui.col({ gap: 10, w: "full" }, [
       ui.row({ justify: "between", align: "center", w: "full" }, [
-        metricLabel(SPEED_ICON, "上一轮速度", palette.speed, "生成和推理 token 除以整轮耗时，含工具和网络等待时间"),
+        metricLabel(SPEED_ICON, "上一轮生成速度", palette.speed, "模型生成速度：生成和推理 token 除以各步流式生成耗时之和（首 token 到流式结束），不含首 token 等待、工具执行和步骤间隔"),
         ui.rich([
           { text: speed?.toFixed(1) ?? "—", size: 26, weight: "semibold", color: palette.speed },
           { text: " tok/s", size: 13, color: "text-weaker" },
@@ -447,7 +447,7 @@ function speedSection(reading: Reading, dark: boolean): UiNode | null {
       last
         ? ui.row({ justify: "between", wrap: true, gap: 8, w: "full" }, [
             stat("生成 token", formatCount(last.generated)),
-            stat("用时", formatDuration(last.elapsedSeconds)),
+            stat("生成用时", formatDuration(last.elapsedSeconds)),
             stat("本轮费用", costText(last.cost)),
             stat("会话累计", costText(reading.cost)),
           ])
@@ -770,7 +770,7 @@ export default plugin.defineWindow((ctx) => {
           icon: SPEED_ICON,
           hue: palette.speed,
           ink: palette.speed,
-          help: "上一轮平均输出速度：从上一条用户消息到最后一条完成回复，输出加推理 token 除以整轮耗时，含工具和网络等待时间",
+          help: "上一轮模型生成速度：生成和推理 token 除以各步流式生成耗时之和（首 token 到流式结束），不含首 token 等待、工具执行和步骤间隔",
         },
       ]
       const totals = reading.detail.totals

@@ -2,9 +2,9 @@
 //
 // Message shapes follow the OpenAPI schemas Session.Message.Assistant and
 // Session.Message.User: assistant messages carry `tokens`
-// ({ input, output, reasoning, cache: { read, write } }), `finish` and
-// `time` ({ created, completed, ... }); user messages carry `time.created`.
-// All timestamps are epoch milliseconds.
+// ({ input, output, reasoning, cache: { read, write } }), `content`,
+// `finish` and `time` ({ created, firstToken, streamed, completed });
+// user messages carry `time.created`. All timestamps are epoch milliseconds.
 //
 // `input` counts only uncached prompt tokens, so a prompt's full size is
 // input + cache.read + cache.write. Session aggregates are cumulative and
@@ -18,10 +18,17 @@ export interface TokenUsageLike {
   cache?: { read?: number; write?: number }
 }
 
+/** One content part of an assistant message; only reasoning text is read. */
+export interface MessageContentLike {
+  type?: string
+  text?: string
+}
+
 export interface MessageLike {
   type?: string
-  time?: { created?: number; completed?: number }
+  time?: { created?: number; firstToken?: number; streamed?: number; completed?: number }
   tokens?: TokenUsageLike | null
+  content?: readonly MessageContentLike[]
   finish?: string | null
   /** USD cost of the message, when the server recorded one. */
   cost?: number | null
@@ -58,7 +65,9 @@ export interface TurnDetail {
   startedAt: number | null
   /** time.completed of the last completed message of the turn. */
   completedAt: number | null
-  /** completedAt - startedAt, in seconds. */
+  /** Summed model generation time of the turn's steps, in seconds: each
+   * step's streamed time (first token to end of stream). Time to first
+   * token, tool execution and gaps between steps are excluded. */
   elapsedSeconds: number | null
   /** Number of completed assistant messages in the turn. */
   steps: number
@@ -77,7 +86,8 @@ export interface TurnDetail {
   /** Prompt tokens of the turn's last completed message (the current
    * context size), not the sum: every step re-sends the context. */
   lastPromptTokens: number | null
-  /** generated / elapsedSeconds, whole turn. */
+  /** generated / elapsedSeconds: model generation speed over the turn's
+   * streamed steps. */
   speed: number | null
   /** Sum of the turn's message costs, or null when none recorded one. */
   cost: number | null
@@ -122,7 +132,9 @@ export interface MeterStats {
   contextCap: number | null
   /** contextUsed / contextCap * 100, when both are known. */
   contextPercent: number | null
-  /** Last completed turn: (output + reasoning) / elapsed seconds, whole turn. */
+  /** Model generation speed of the last completed turn: (output + reasoning)
+   * per second of streamed generation time (summed per step, excluding time
+   * to first token, tool execution and gaps between steps). */
   speed: number | null
   /** time.completed of the last completed assistant message. */
   completedAt: number | null
@@ -135,6 +147,16 @@ const EMPTY: MeterStats = {
   speed: null,
   completedAt: null,
 }
+
+/** OpenCode treats a step's reasoning as hidden when its visible reasoning
+ * text has fewer characters than its reasoning token count. */
+const MIN_REASONING_CHARS_PER_TOKEN = 1
+
+/** A step reporting more than this many generated tokens per second is
+ * treated as a first-token timing artefact (for example reasoning tokens
+ * streamed before firstToken was recorded) and falls back to the whole
+ * streamed window, matching OpenCode's own speed calculation. */
+const MAX_PLAUSIBLE_TOKENS_PER_SECOND = 3000
 
 const num = (value: unknown): number | null =>
   typeof value === "number" && Number.isFinite(value) ? value : null
@@ -177,21 +199,59 @@ function lastTurn(sorted: readonly MessageLike[], completed: readonly MessageLik
   return { turn, startedAt: num(sorted[lastUserIndex]?.time?.created) }
 }
 
-function turnSpeed(turn: readonly MessageLike[], startedAt: number | null): number | null {
-  const last = turn[turn.length - 1]
-  const completedAt = num(last?.time?.completed)
-  if (completedAt === null) return null
-  const total = turn.reduce((sum, message) => sum + generated(message.tokens!), 0)
-  if (startedAt !== null && completedAt > startedAt && total > 0) {
-    return total / ((completedAt - startedAt) / 1000)
+const hasHiddenReasoning = (message: MessageLike): boolean => {
+  const reasoning = num(message.tokens?.reasoning) ?? 0
+  if (reasoning <= 0 || message.content === undefined) return false
+  const chars = message.content.reduce(
+    (sum, part) => sum + (part.type === "reasoning" ? (part.text?.length ?? 0) : 0),
+    0,
+  )
+  return chars < reasoning * MIN_REASONING_CHARS_PER_TOKEN
+}
+
+/** Time a step spent streaming generated tokens, in ms. Uses firstToken to
+ * streamed; steps without a usable firstToken (or whose reasoning text was
+ * not streamed) fall back to the whole streamed window (created to streamed),
+ * then to the whole step (created to completed) for older data. */
+function generationMs(message: MessageLike): number | null {
+  const created = num(message.time?.created)
+  const streamed = num(message.time?.streamed)
+  const completed = num(message.time?.completed)
+  if (streamed !== null) {
+    const fullStream = created !== null ? streamed - created : null
+    const firstToken = num(message.time?.firstToken)
+    if (firstToken !== null && !hasHiddenReasoning(message)) {
+      const streamMs = streamed - firstToken
+      if (streamMs > 0) {
+        const tokens = message.tokens ? generated(message.tokens) : 0
+        if (tokens / (streamMs / 1000) <= MAX_PLAUSIBLE_TOKENS_PER_SECOND) return streamMs
+      }
+    }
+    return fullStream
   }
-  // Fall back to the single last completed message, as before.
-  const created = num(last?.time?.created)
-  const single = generated(last.tokens!)
-  if (created !== null && completedAt > created && single > 0) {
-    return single / ((completedAt - created) / 1000)
-  }
+  if (created !== null && completed !== null) return completed - created
   return null
+}
+
+/** Generated tokens and summed streamed seconds over the steps that have a
+ * positive generation time. */
+function generationTotals(turn: readonly MessageLike[]): { tokens: number; seconds: number | null } {
+  let tokens = 0
+  let ms = 0
+  for (const message of turn) {
+    if (!message.tokens) continue
+    const stepMs = generationMs(message)
+    if (stepMs === null || stepMs <= 0) continue
+    tokens += generated(message.tokens)
+    ms += stepMs
+  }
+  return { tokens, seconds: ms > 0 ? ms / 1000 : null }
+}
+
+function turnSpeed(turn: readonly MessageLike[]): number | null {
+  const totals = generationTotals(turn)
+  if (totals.seconds === null || totals.tokens <= 0) return null
+  return totals.tokens / totals.seconds
 }
 
 export function computeStats(
@@ -206,13 +266,13 @@ export function computeStats(
   const cap = num(contextLimit)
   const used = promptTokens(last.tokens)
   const completedAt = num(last.time?.completed)
-  const { turn, startedAt } = lastTurn(sorted, completed)
+  const { turn } = lastTurn(sorted, completed)
 
   return {
     contextUsed: used,
     contextCap: cap,
     contextPercent: cap !== null && cap > 0 ? (used / cap) * 100 : null,
-    speed: turnSpeed(turn, startedAt),
+    speed: turnSpeed(turn),
     completedAt,
   }
 }
@@ -265,8 +325,7 @@ export function computeDetailedStats(
 
   const { turn, startedAt } = lastTurn(sorted, completed)
   const completedAt = base.completedAt
-  const elapsedSeconds =
-    startedAt !== null && completedAt > startedAt ? (completedAt - startedAt) / 1000 : null
+  const elapsedSeconds = generationTotals(turn).seconds
   const lastDetail: TurnDetail = {
     startedAt,
     completedAt,

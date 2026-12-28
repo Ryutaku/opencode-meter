@@ -43,17 +43,56 @@ describe("computeStats", () => {
     assert.equal(stats.completedAt, 3000)
   })
 
-  test("turn speed spans the last user message and sums generated tokens", () => {
+  test("turn speed sums streamed generation time, excluding first-token and tool waits", () => {
     const stats = computeStats(
       [
         { type: "user", time: { created: 1000 } },
-        assistant({ time: { created: 1100, completed: 2100 }, tokens: { input: 1, output: 50, reasoning: 0, cache: { read: 0, write: 0 } } }),
-        assistant({ time: { created: 2200, completed: 3100 }, tokens: { input: 1, output: 30, reasoning: 20, cache: { read: 0, write: 0 } } }),
+        assistant({
+          time: { created: 1100, firstToken: 1600, streamed: 2600, completed: 2800 },
+          tokens: { input: 1, output: 50, reasoning: 0, cache: { read: 0, write: 0 } },
+        }),
+        assistant({
+          time: { created: 6000, firstToken: 6500, streamed: 7500, completed: 7700 },
+          tokens: { input: 1, output: 30, reasoning: 20, cache: { read: 0, write: 0 } },
+        }),
       ],
       100000,
     )
-    // 100 generated tokens over 2.1 s from the user message.
-    assert.ok(Math.abs((stats.speed ?? 0) - 100 / 2.1) < 1e-9)
+    // 100 generated tokens over 1.0 s + 1.0 s of streaming; the 3.2 s wait
+    // between steps and the 0.5 s time to first token are excluded.
+    assert.ok(Math.abs((stats.speed ?? 0) - 50) < 1e-9)
+  })
+
+  test("falls back to the full streamed window when first token is unknown", () => {
+    const stats = computeStats(
+      [assistant({ time: { created: 1000, streamed: 3000, completed: 3200 } })],
+      100000,
+    )
+    assert.ok(Math.abs((stats.speed ?? 0) - 60) < 1e-9) // 120 tokens / 2.0 s
+  })
+
+  test("hidden reasoning falls back to the full streamed window", () => {
+    const time = { created: 1000, firstToken: 1500, streamed: 3000, completed: 3100 }
+    const hidden = computeStats([assistant({ time, content: [] })], 100000)
+    const visible = computeStats(
+      [assistant({ time, content: [{ type: "reasoning", text: "x".repeat(20) }] })],
+      100000,
+    )
+    assert.ok(Math.abs((hidden.speed ?? 0) - 60) < 1e-9) // 120 tokens / 2.0 s
+    assert.ok(Math.abs((visible.speed ?? 0) - 80) < 1e-9) // 120 tokens / 1.5 s
+  })
+
+  test("implausibly fast first-token timing falls back to the full streamed window", () => {
+    const stats = computeStats(
+      [
+        assistant({
+          time: { created: 1000, firstToken: 1900, streamed: 2000, completed: 2100 },
+          tokens: { input: 0, output: 1000, reasoning: 0, cache: { read: 0, write: 0 } },
+        }),
+      ],
+      100000,
+    )
+    assert.ok(Math.abs((stats.speed ?? 0) - 1000) < 1e-9) // 1000 tokens / 1.0 s
   })
 
   test("falls back to a single message when there is no preceding user message", () => {
@@ -85,26 +124,26 @@ describe("computeDetailedStats", () => {
     { type: "user", time: { created: 1000 } },
     {
       type: "assistant",
-      time: { created: 1100, completed: 2100 },
+      time: { created: 1100, firstToken: 1300, streamed: 1900, completed: 2100 },
       tokens: { input: 10, output: 50, reasoning: 0, cache: { read: 900, write: 0 } },
       finish: "stop",
       cost: 0.01,
     },
     {
       type: "assistant",
-      time: { created: 2200, completed: 3100 },
+      time: { created: 3200, firstToken: 3400, streamed: 4000, completed: 4100 },
       tokens: { input: 5, output: 30, reasoning: 20, cache: { read: 1000, write: 10 } },
       finish: "stop",
       cost: 0.02,
     },
   ]
 
-  test("last turn aggregates its steps and times from the user message", () => {
+  test("last turn aggregates its steps and their streamed generation times", () => {
     const stats = computeDetailedStats(turn, 100000)
     assert.equal(stats.last?.steps, 2)
     assert.equal(stats.last?.startedAt, 1000)
-    assert.equal(stats.last?.completedAt, 3100)
-    assert.equal(stats.last?.elapsedSeconds, 2.1)
+    assert.equal(stats.last?.completedAt, 4100)
+    assert.equal(stats.last?.elapsedSeconds, 1.2)
     assert.equal(stats.last?.input, 15)
     assert.equal(stats.last?.output, 80)
     assert.equal(stats.last?.reasoning, 20)
@@ -112,7 +151,7 @@ describe("computeDetailedStats", () => {
     assert.equal(stats.last?.cacheRead, 1900)
     assert.equal(stats.last?.cacheWrite, 10)
     assert.equal(stats.last?.lastPromptTokens, 1015)
-    assert.ok(Math.abs((stats.last?.speed ?? 0) - 100 / 2.1) < 1e-9)
+    assert.ok(Math.abs((stats.last?.speed ?? 0) - 100 / 1.2) < 1e-9)
     assert.ok(Math.abs((stats.last?.cost ?? 0) - 0.03) < 1e-9)
     assert.equal(stats.speed, stats.last?.speed)
   })

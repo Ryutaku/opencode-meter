@@ -120,7 +120,7 @@ function MeterPanel(props: { panel: PanelInput }) {
           {formatTokens(stats()?.contextUsed ?? null)}/{formatTokens(stats()?.contextCap ?? null)}
         </text>
         <text fg={context.theme.text.base}>
-          上一轮平均速度 {stats()?.speed === null ? "—" : `${stats()!.speed!.toFixed(1)} tok/s`}
+          上一轮生成速度 {stats()?.speed === null ? "—" : `${stats()!.speed!.toFixed(1)} tok/s`}
         </text>
         <text fg={context.theme.text.base}>
           会话累计费用 {cost() === null ? "—" : `$${cost()!.toFixed(4)}`}
