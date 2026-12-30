@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
+import { createLiveSpeed, formatSpeed } from "./live-speed.ts"
 import {
   cacheHitPercent,
   computeDetailedStats,
@@ -9,6 +10,39 @@ import {
   formatTokens,
   type MessageLike,
 } from "./stats.ts"
+
+describe("live speed", () => {
+  const step = { sessionID: "s", assistantMessageID: "a" }
+
+  test("throttles mixed deltas and drops samples outside the rolling window", () => {
+    const stream = createLiveSpeed()
+    stream.update("session.reasoning.delta", { ...step, delta: "首块" }, 0)
+    stream.update("session.reasoning.delta", { ...step, delta: "思考" }, 499)
+    assert.equal(stream.value, null)
+    stream.update("session.text.delta", { ...step, delta: "abcd" }, 500)
+    assert.equal(formatSpeed(stream.value, 42), "6.0")
+    stream.update("session.tool.input.delta", { ...step, delta: "12345678" }, 1000)
+    assert.equal(stream.value, 5)
+    stream.update("session.text.delta", { ...step, delta: "字" }, 3500)
+    assert.equal(stream.value, 1)
+    stream.update("session.step.ended", step, 3600)
+    assert.equal(formatSpeed(stream.value, 42), "42.0")
+  })
+
+  test("isolates steps and clears the estimate on interruption", () => {
+    const stream = createLiveSpeed()
+    const next = { ...step, assistantMessageID: "b", delta: "字" }
+    stream.update("session.text.delta", { ...step, delta: "字" }, 0)
+    stream.update("session.text.delta", next, 10000)
+    assert.equal(stream.value, null)
+    stream.update("session.text.delta", next, 10500)
+    stream.update("session.step.ended", step, 10600)
+    assert.equal(stream.value, 2)
+    stream.update("session.execution.interrupted", { sessionID: "s" }, 10700)
+    assert.equal(stream.active, false)
+    assert.equal(stream.value, null)
+  })
+})
 
 const assistant = (over: Partial<MessageLike>): MessageLike => ({
   type: "assistant",

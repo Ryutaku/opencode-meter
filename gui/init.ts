@@ -1,3 +1,4 @@
+import { createLiveSpeed, formatSpeed, SPEED_EVENTS, STEP_ENDED, type SpeedEventData } from "../src/live-speed.ts"
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 import {
@@ -44,12 +45,16 @@ const REFRESH_DEBOUNCE_MS = 600
 const GO_USAGE_INTERVAL_SECONDS = 60
 const MESSAGE_PAGE_LIMIT = 100
 const HISTORY_LIMIT = 20
+const MIN_TOOLBAR_COST = 0.001
 // Context tone follows the *remaining* share, like codex-meter: red when
 // little is left, amber when getting low.
 const CRITICAL_REMAINING_PERCENT = 10
 const LOW_REMAINING_PERCENT = 20
 
+const LIVE_HELP = "按最近 3 秒收到的正文、推理和工具参数估算，步骤完成后按实际 token 统计"
+
 interface Reading {
+  live?: number | null
   detail: DetailedMeterStats | null
   /** Session cost from Sessions.Get, authoritative over per-message sums. */
   cost: number | null
@@ -57,6 +62,7 @@ interface Reading {
 }
 
 interface FetchState {
+  retryForced?: boolean
   messagesVersion: number | null
   lastFetchAt: number
   inFlight: boolean
@@ -425,7 +431,8 @@ function stat(label: string, value: string): UiNode {
 function speedSection(reading: Reading, dark: boolean): UiNode | null {
   const detail = reading.detail
   if (!detail) return null
-  const speed = detail.speed
+  const live = reading.live ?? null
+  const speed = live ?? detail.speed
   const palette = paletteOf(dark)
   const last = detail.last
   if (!last && speed == null) {
@@ -438,13 +445,13 @@ function speedSection(reading: Reading, dark: boolean): UiNode | null {
   return hoverable(dark, [
     ui.col({ gap: 10, w: "full" }, [
       ui.row({ justify: "between", align: "center", w: "full" }, [
-        metricLabel(SPEED_ICON, "上一轮生成速度", palette.speed, "模型生成速度：生成和推理 token 除以各步流式生成耗时之和（首 token 到流式结束），不含首 token 等待、工具执行和步骤间隔"),
+        metricLabel(SPEED_ICON, live === null ? "上一轮生成速度" : "实时生成速度", palette.speed, live !== null ? LIVE_HELP : "模型生成速度：生成和推理 token 除以各步流式生成耗时之和（首 token 到流式结束），不含首 token 等待、工具执行和步骤间隔"),
         ui.rich([
-          { text: speed?.toFixed(1) ?? "—", size: 26, weight: "semibold", color: palette.speed },
+          { text: formatSpeed(live, detail.speed), size: 26, weight: "semibold", color: palette.speed },
           { text: " tok/s", size: 13, color: "text-weaker" },
         ]),
       ]),
-      last
+      last && live === null
         ? ui.row({ justify: "between", wrap: true, gap: 8, w: "full" }, [
             stat("生成 token", formatCount(last.generated)),
             stat("生成用时", formatDuration(last.elapsedSeconds)),
@@ -533,6 +540,19 @@ export default plugin.defineWindow((ctx) => {
   const Layout = ctx.GetService("Layout")
   const changed = ctx.CreateSignal()
   let disposed = false
+  const streams = new Map<string, ReturnType<typeof createLiveSpeed>>()
+  const emptyDetail = computeDetailedStats([])
+
+  function displayReading(id: string): Reading | undefined {
+    const reading = readings.get(id)
+    const live = streams.get(id)?.value
+    if (live == null) return reading
+    return { cost: null, modelLabel: "", ...reading, detail: reading?.detail ?? emptyDetail, live }
+  }
+
+  function waitingText(reading?: Reading) {
+    return reading?.live == null ? "暂无用量数据，等待第一条完成回复。" : `实时生成速度 ${formatSpeed(reading.live)} tok/s`
+  }
 
   function lookupCap(session: Session): number | undefined {
     const providerID = session.usageProviderId ?? session.providerId
@@ -565,7 +585,10 @@ export default plugin.defineWindow((ctx) => {
 
   async function refresh(sessionID: string, force = false): Promise<void> {
     const state = fetchState(sessionID)
-    if (state.inFlight) return
+    if (state.inFlight) {
+      if (force) state.retryForced = true
+      return
+    }
     const now = Date.now()
     if (!force && now - state.lastFetchAt < REFRESH_DEBOUNCE_MS) return
     const session = Sessions.Get(sessionID)
@@ -601,6 +624,10 @@ export default plugin.defineWindow((ctx) => {
       // Keep the last good reading; the next refresh retries.
     } finally {
       state.inFlight = false
+      if (state.retryForced && !disposed) {
+        state.retryForced = false
+        await refresh(sessionID, true)
+      }
     }
   }
 
@@ -655,6 +682,25 @@ export default plugin.defineWindow((ctx) => {
     })
   }
 
+  for (const type of SPEED_EVENTS) {
+    Server.OnEvent<SpeedEventData>(type).Connect((event) => {
+      const data = event.data
+      if (disposed || event.type !== type || !data?.sessionID) return
+      const id = data.sessionID
+      const existing = streams.get(id)
+      if (!existing && Sessions.Routed()?.id !== id) return
+      const stream = existing ?? createLiveSpeed()
+      const before = stream.value
+      stream.update(type, data, Date.now())
+      if (stream.active) streams.set(id, stream)
+      else streams.delete(id)
+      if (stream.value !== before) changed.Fire()
+      if (type === STEP_ENDED) task.spawn(async () => {
+        if (!disposed) await refresh(id, true)
+      })
+    })
+  }
+
   Sessions.Changed.Connect((session) => scheduleRefresh(session.id))
   Sessions.RoutedChanged.Connect((session) => {
     if (session) scheduleRefresh(session.id, true)
@@ -682,13 +728,13 @@ export default plugin.defineWindow((ctx) => {
     width: POPOVER_WIDTH,
     render: (view, props) => {
       const sessionId = props.data?.sessionId ?? Sessions.Routed()?.id
-      const reading = sessionId ? readings.get(sessionId) : undefined
+      const reading = sessionId ? displayReading(sessionId) : undefined
       return view.Memo(`meter-popover:${sessionId ?? "none"}`, `${view.dark}:${changed.Version()}:${sessionId ?? ""}`, () => {
         if (!reading?.detail || reading.detail.completedAt === null) {
           return popoverSheet(view.dark, [
             acrylicLayers(view.dark),
             panelHeader(view.dark),
-            ui.text("暂无用量数据，等待第一条完成回复。", { size: 13, color: "text-weak" }),
+            ui.text(waitingText(reading), { size: 13, color: "text-weak" }),
           ])
         }
         const updated = formatUpdated(reading.detail.completedAt)
@@ -718,17 +764,17 @@ export default plugin.defineWindow((ctx) => {
   // Inline in the composer toolbar, before its spacer: a ring per reading,
   // each a button in its own right, so a press has an anchor to open the
   // detail popover against.
-  ctx.AddSlot({
+  const toolbar: SlotSpec<"composer.toolbar"> = {
     id: "meter",
     at: "composer.toolbar",
     order: 10,
     render: (view, props) => {
       const sessionId = props.sessionId
       if (!sessionId) return null
-      const reading = readings.get(sessionId)
-      if (!reading?.detail || reading.detail.completedAt === null) return null
+      const reading = displayReading(sessionId)
+      if (!reading?.detail || (reading.detail.completedAt === null && reading.live == null)) return null
       const context = contextView(reading)
-      const speed = reading.detail.speed
+      const live = reading.live ?? null
       const palette = paletteOf(view.dark)
       const tone = toneForRemaining(reading.detail.contextPercent)
       // The toolbar row reads like an instrument strip: one small ring per
@@ -765,14 +811,15 @@ export default plugin.defineWindow((ctx) => {
           // A rate has no share to draw, so speed carries no ring.
           id: "speed",
           label: null,
-          value: `${speed == null ? "—" : speed.toFixed(1)} tok/s`,
+          value: `${formatSpeed(live, reading.detail.speed)} tok/s`,
           ring: null,
           icon: SPEED_ICON,
           hue: palette.speed,
           ink: palette.speed,
-          help: "上一轮模型生成速度：生成和推理 token 除以各步流式生成耗时之和（首 token 到流式结束），不含首 token 等待、工具执行和步骤间隔",
+          help: live !== null ? LIVE_HELP : "上一轮模型生成速度：生成和推理 token 除以各步流式生成耗时之和（首 token 到流式结束），不含首 token 等待、工具执行和步骤间隔",
         },
       ]
+      if (reading.detail.completedAt === null) metrics.shift()
       const totals = reading.detail.totals
       // Session-wide, not the last step: a mid-turn continuation replays a
       // fully cached prompt, so a single step's hit rate reads 100%.
@@ -836,7 +883,7 @@ export default plugin.defineWindow((ctx) => {
           help: "每月窗口已用额度",
         })
       }
-      if (reading.cost !== null && reading.cost >= 0.001) {
+      if (reading.cost !== null && reading.cost >= MIN_TOOLBAR_COST) {
         metrics.push({
           id: "cost",
           label: null,
@@ -848,9 +895,7 @@ export default plugin.defineWindow((ctx) => {
           help: "会话累计费用",
         })
       }
-      // Polls update the detail even when the toolbar is unchanged. Keep
-      // the pressed element alive across those refreshes.
-      const version = `${view.dark}|` + metrics.map(({ id, value, ring }) => `${id}=${value}:${ring ?? "-"}`).join("|")
+      const version = `${view.dark}:${changed.Version()}:${sessionId}`
       return view.Memo(`${TOOLBAR_KEY}:${sessionId}`, version, () => {
         return ui.row(
           { align: "center", gap: 10 },
@@ -914,6 +959,33 @@ export default plugin.defineWindow((ctx) => {
         )
       })
     },
+  }
+  ctx.AddSlot(toolbar)
+
+  // OpenCode 2.7.0: window Refresh() only bumps half.epoch. The outer
+  // composer-body memo uses composer_surfaces_version (scopes.rs), which
+  // ignores that epoch. AddSlot replaces the same key and advances the
+  // composer scope (bridge/ctx.rs). Avoid registry churn on unchanged polls.
+  let lastToolbarState = ""
+  changed.Connect(() => {
+    if (disposed) return
+    const id = Sessions.Routed()?.id
+    if (!id) return
+    const reading = displayReading(id)
+    const detail = reading?.detail
+    const live = reading?.live ?? null
+    const now = Date.now()
+    const state = detail?.completedAt == null && live === null ? "" : [
+      id, live !== null, formatSpeed(live, detail?.speed),
+      detail?.completedAt != null, detail?.contextPercent, detail?.contextUsed,
+      cacheHitPercent(detail?.totals)?.toFixed(2), cacheHitPercent(detail?.lastBreakdown)?.toFixed(2),
+      reading?.cost != null && reading.cost >= MIN_TOOLBAR_COST ? reading.cost.toFixed(3) : "",
+      goUsage?.weekly.percent, goUsage && goUsage.weekly.resetsAt <= now,
+      goUsage?.monthly.percent, goUsage && goUsage.monthly.resetsAt <= now,
+    ].join("|")
+    if (state === lastToolbarState) return
+    ctx.AddSlot(toolbar)
+    lastToolbarState = state
   })
 
   ctx.AddPanel({
@@ -922,13 +994,13 @@ export default plugin.defineWindow((ctx) => {
     description: "上下文占用构成和 OpenCode Go 额度，桌面右侧面板另画最近二十轮的上下文走势",
     mobile: { title: "用量详情", order: 10, kind: "drawer" },
     render: (view, props) => {
-      const reading = readings.get(props.sessionId)
+      const reading = displayReading(props.sessionId)
       return view.Memo(`meter-panel:${props.sessionId}`, `${view.dark}:${changed.Version()}:${props.sessionId}`, () => {
         if (!reading?.detail || reading.detail.completedAt === null) {
           return ui.frame(glassFrame(view.dark, { w: "full", pad: PAD, gap: 12 }), [
             acrylicLayers(view.dark),
             panelHeader(view.dark),
-            ui.text("暂无用量数据，等待第一条完成回复。", { size: 13, color: "text-weak" }),
+            ui.text(waitingText(reading), { size: 13, color: "text-weak" }),
           ])
         }
         const updated = formatUpdated(reading.detail.completedAt)

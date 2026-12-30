@@ -1,3 +1,4 @@
+import { createLiveSpeed, formatSpeed, SPEED_EVENTS, STEP_ENDED } from "./src/live-speed.ts"
 import { createSignal, onCleanup, onMount, Show } from "solid-js"
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import type { PanelInput } from "@opencode/plugin/tui/context"
@@ -16,12 +17,16 @@ type CurrentModelLike = { id?: unknown; modelID?: unknown; providerID?: unknown 
 // turn is in progress, and on any sync failure.
 function useMeterData(sessionID: string | undefined) {
   const context = usePlugin()
+  const [live, setLive] = createSignal<number | null>(null)
   const [stats, setStats] = createSignal<MeterStats | null>(null)
   const [cost, setCost] = createSignal<number | null>(null)
   const [modelLabel, setModelLabel] = createSignal("")
 
+  let revision = 0
+  let applied = 0
   async function refresh() {
     if (!sessionID) return
+    const request = ++revision
     try {
       await context.data.session.message.sync(sessionID)
       const messages = context.data.session.message.list(sessionID) as MessageLike[]
@@ -49,6 +54,8 @@ function useMeterData(sessionID: string | undefined) {
       } catch {
         // Keep the previous limit instead of clearing the reading.
       }
+      if (request < applied) return
+      applied = request
       setStats(computeStats(messages, limit))
 
       const sessionCost = context.data.session.cost(sessionID) as unknown
@@ -59,12 +66,21 @@ function useMeterData(sessionID: string | undefined) {
   }
 
   onMount(() => {
+    const stream = createLiveSpeed()
+    for (const type of SPEED_EVENTS) {
+      onCleanup(context.data.on(type, ({ data }) => {
+        if (data.sessionID !== sessionID) return
+        stream.update(type, data, Date.now())
+        setLive(stream.value)
+        if (type === STEP_ENDED) void refresh()
+      }))
+    }
     void refresh()
     const timer = setInterval(() => void refresh(), POLL_INTERVAL_MS)
     onCleanup(() => clearInterval(timer))
   })
 
-  return { stats, cost, modelLabel }
+  return { live, stats, cost, modelLabel }
 }
 
 function bar(percent: number): string {
@@ -74,15 +90,15 @@ function bar(percent: number): string {
 
 function MeterStatus(props: { sessionID?: string }) {
   const context = usePlugin()
-  const { stats, cost } = useMeterData(props.sessionID)
+  const { live, stats, cost } = useMeterData(props.sessionID)
   const text = () => {
     const current = stats()
-    if (!current || current.contextPercent === null || current.contextUsed === null) return "用量 —"
+    if (!current || current.contextPercent === null || current.contextUsed === null) return live() === null ? "用量 —" : `${formatSpeed(live())} tok/s`
     const price = cost()
     return (
       `上下文 ${Math.round(current.contextPercent)}% ${bar(current.contextPercent)} ` +
       `${formatTokens(current.contextUsed)}/${formatTokens(current.contextCap)} · ` +
-      `${current.speed === null ? "—" : current.speed.toFixed(1)} tok/s` +
+      `${formatSpeed(live(), current.speed)} tok/s` +
       (price !== null && price > 0 ? ` · $${price.toFixed(3)}` : "")
     )
   }
@@ -95,7 +111,7 @@ function MeterStatus(props: { sessionID?: string }) {
 
 function MeterPanel(props: { panel: PanelInput }) {
   const context = usePlugin()
-  const { stats, cost, modelLabel } = useMeterData(props.panel.sessionID)
+  const { live, stats, cost, modelLabel } = useMeterData(props.panel.sessionID)
   const updated = () => {
     const completedAt = stats()?.completedAt
     return completedAt
@@ -113,14 +129,14 @@ function MeterPanel(props: { panel: PanelInput }) {
       <text fg={context.theme.text.base}>用量详情</text>
       <Show
         when={stats()?.completedAt !== null && stats()?.completedAt !== undefined}
-        fallback={<text fg={context.theme.text.base}>暂无用量数据，等待第一条完成回复。</text>}
+        fallback={<text fg={context.theme.text.base}>{live() === null ? "暂无用量数据，等待第一条完成回复。" : `实时生成速度 ${formatSpeed(live())} tok/s`}</text>}
       >
         <text fg={context.theme.text.base}>
           上下文占用 {stats()?.contextPercent === null ? "—" : `${Math.round(stats()!.contextPercent!)}%`} ·{" "}
           {formatTokens(stats()?.contextUsed ?? null)}/{formatTokens(stats()?.contextCap ?? null)}
         </text>
         <text fg={context.theme.text.base}>
-          上一轮生成速度 {stats()?.speed === null ? "—" : `${stats()!.speed!.toFixed(1)} tok/s`}
+          {live() === null ? "上一轮生成速度" : "实时生成速度"} {formatSpeed(live(), stats()?.speed)} tok/s
         </text>
         <text fg={context.theme.text.base}>
           会话累计费用 {cost() === null ? "—" : `$${cost()!.toFixed(4)}`}
