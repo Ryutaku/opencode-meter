@@ -38,6 +38,7 @@ const PANEL_ID = "usage"
 const POPOVER_ID = "usage"
 const TOOLBAR_KEY = "meter-toolbar"
 const POPOVER_WIDTH = 420
+const PANEL_BAR_HEIGHT = 4
 const POPOVER_GAP = 8
 const SHADOW_INSET = 12
 const POLL_INTERVAL_SECONDS = 5
@@ -388,7 +389,7 @@ function contextSection(reading: Reading, dark: boolean): UiNode {
           { weight: context.percent, fill: base },
           { weight: Math.max(0, 100 - context.percent), fill: palette.track },
         ],
-        6,
+        PANEL_BAR_HEIGHT,
         palette.track,
       ),
       hit === null
@@ -401,7 +402,7 @@ function contextSection(reading: Reading, dark: boolean): UiNode {
               ]),
               ui.text(`${hit.toFixed(2)}%`, { ...ROW_VALUE_STYLE, color: hitInk }),
             ]),
-            stackedBar([{ weight: hit, fill: hitInk }, { weight: 100 - hit, fill: palette.track }], 6, palette.track),
+            stackedBar([{ weight: hit, fill: hitInk }, { weight: 100 - hit, fill: palette.track }], PANEL_BAR_HEIGHT, palette.track),
             breakdown
               ? ui.text(
                   `未缓存 ${formatTokens(breakdown.input)} · 读缓存 ${formatTokens(breakdown.cacheRead)} · 写缓存 ${formatTokens(breakdown.cacheWrite)}${
@@ -474,8 +475,8 @@ function goResetColumns(text: string, style: UiTextProps): UiNode {
 function goRow(label: string, window: GoWindow, hue: HexColor, dark: boolean): UiNode {
   const palette = paletteOf(dark)
   const now = Date.now()
-  // The panel and the toolbar ring say the same number for the same window,
-  // so both speak in the used share.
+  // The panel speaks in the used share, matching the model picker's Go
+  // usage header.
   const used = Math.min(100, Math.max(0, window.percent))
   const remaining = 100 - used
   const expired = window.resetsAt <= now
@@ -490,7 +491,7 @@ function goRow(label: string, window: GoWindow, hue: HexColor, dark: boolean): U
     ]),
     ui.box(
       { grow: 1, minW: 24 },
-      [stackedBar([{ weight: used, fill: barHue }, { weight: remaining, fill: palette.track }], 8, palette.track)],
+      [stackedBar([{ weight: used, fill: barHue }, { weight: remaining, fill: palette.track }], PANEL_BAR_HEIGHT, palette.track)],
     ),
     goColumns(expired ? "—" : `${Math.floor(used)}%`, {
       ...ROW_VALUE_STYLE,
@@ -779,10 +780,10 @@ export default plugin.defineWindow((ctx) => {
       const tone = toneForRemaining(reading.detail.contextPercent)
       // The toolbar row reads like an instrument strip: one small ring per
       // reading in its own hue, so the arc carries the share and the number
-      // next to it stays readable. The Go rings show the *used* share, the
-      // way the reference does; the panel is the one that shows what is left.
-      // Keep the slot root separate from its anchors. A press has no
-      // viewport coordinates, so center on the specific metric pressed.
+      // next to it stays readable. Weekly and monthly Go quota stay in the
+      // detail panel only. Keep the slot root separate from its anchors. A
+      // press has no viewport coordinates, so center on the specific metric
+      // pressed.
       const metrics: {
         id: string
         label: string | null
@@ -842,45 +843,6 @@ export default plugin.defineWindow((ctx) => {
           help: `会话缓存命中率：本会话全部 prompt token 中从 prompt 缓存读取的占比${
             lastHit === null ? "" : `；最近一步 ${lastHit.toFixed(2)}%`
           }`,
-        })
-      }
-      if (goUsage) {
-        const used = (window: GoWindow) => Math.round(window.percent)
-        // The ring colour is the window's identity colour; a low budget
-        // overrides it. Exactly the rule the panel rows use.
-        const hueFor = (window: GoWindow, identity: HexColor) =>
-          100 - used(window) <= CRITICAL_REMAINING_PERCENT
-            ? palette.vermilion
-            : 100 - used(window) <= LOW_REMAINING_PERCENT
-              ? palette.amber
-              : identity
-        // The figure turns amber / vermilion on the same thresholds as its
-        // ring, so a low window is unmistakable in the strip.
-        const inkFor = (window: GoWindow) =>
-          window.resetsAt <= Date.now() || 100 - used(window) <= CRITICAL_REMAINING_PERCENT
-            ? palette.vermilion
-            : 100 - used(window) <= LOW_REMAINING_PERCENT
-              ? palette.amber
-              : "text-strong"
-        metrics.push({
-          id: "go-weekly",
-          label: "周",
-          value: `${used(goUsage.weekly)}%`,
-          ring: used(goUsage.weekly),
-          icon: null,
-          hue: hueFor(goUsage.weekly, palette.weekly),
-          ink: inkFor(goUsage.weekly),
-          help: "每周窗口已用额度",
-        })
-        metrics.push({
-          id: "go-monthly",
-          label: "月",
-          value: `${used(goUsage.monthly)}%`,
-          ring: used(goUsage.monthly),
-          icon: null,
-          hue: hueFor(goUsage.monthly, palette.monthly),
-          ink: inkFor(goUsage.monthly),
-          help: "每月窗口已用额度",
         })
       }
       if (reading.cost !== null && reading.cost >= MIN_TOOLBAR_COST) {
@@ -974,14 +936,11 @@ export default plugin.defineWindow((ctx) => {
     const reading = displayReading(id)
     const detail = reading?.detail
     const live = reading?.live ?? null
-    const now = Date.now()
     const state = detail?.completedAt == null && live === null ? "" : [
       id, live !== null, formatSpeed(live, detail?.speed),
       detail?.completedAt != null, detail?.contextPercent, detail?.contextUsed,
       cacheHitPercent(detail?.totals)?.toFixed(2), cacheHitPercent(detail?.lastBreakdown)?.toFixed(2),
       reading?.cost != null && reading.cost >= MIN_TOOLBAR_COST ? reading.cost.toFixed(3) : "",
-      goUsage?.weekly.percent, goUsage && goUsage.weekly.resetsAt <= now,
-      goUsage?.monthly.percent, goUsage && goUsage.monthly.resetsAt <= now,
     ].join("|")
     if (state === lastToolbarState) return
     ctx.AddSlot(toolbar)
